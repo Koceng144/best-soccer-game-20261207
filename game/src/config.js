@@ -63,7 +63,25 @@ export const TEAMS = {
   },
 };
 
-// Formation offsets (fractions of the pitch, from the team's own goal).
+// Difficulty: how fast the AI thinks and moves, how well it shoots, and
+// how sharply the keepers read a shot. AMATEUR is a gentle introduction,
+// PRO is the default, LEGEND is quick and clinical.
+export const DIFFICULTY = {
+  amateur: { label: 'AMATEUR', aiSpeed: 0.85, aiErr: 1.45, keeperErr: 1.35 },
+  pro: { label: 'PRO', aiSpeed: 1.0, aiErr: 1.0, keeperErr: 1.0 },
+  legend: { label: 'LEGEND', aiSpeed: 1.12, aiErr: 0.72, keeperErr: 0.72 },
+};
+export const DIFFICULTY_KEYS = ['amateur', 'pro', 'legend'];
+
+// Advertising board copy, shown around the pitch in rotation.
+export const AD_BOARDS = [
+  { text: 'NIGHT MATCH', bg: '#e5484d', fg: '#ffffff' },
+  { text: 'MAKE.FUN CUP', bg: '#1b2440', fg: '#ffd166' },
+  { text: 'FLOODLIGHT ENERGY', bg: '#3e7bfa', fg: '#ffffff' },
+  { text: 'RED FC', bg: '#1b2440', fg: '#ff6b6b' },
+  { text: 'BLUE FC', bg: '#1b2440', fg: '#6ea8ff' },
+  { text: 'MAKE.FUN', bg: '#ffd166', fg: '#1b2440' },
+];
 // Each team: 1 goalkeeper, 2 defenders, 2 forwards. attack=+1 means the
 // team defends the left goal and attacks right; the formation is mirrored.
 export const FORMATION = [

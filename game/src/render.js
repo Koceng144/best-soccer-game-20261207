@@ -1,6 +1,6 @@
 // Night Match — every pixel the judge sees: the dark stadium, the floodlit
 // striped pitch, the players, the ball, the HUD and the screens.
-import { W, H, PITCH, CX, CY, GOAL, PLAYER_R, BALL_R, TEAMS } from './config.js';
+import { W, H, PITCH, CX, CY, GOAL, PLAYER_R, BALL_R, TEAMS, AD_BOARDS, DIFFICULTY_KEYS, DIFFICULTY } from './config.js';
 
 const TAU = Math.PI * 2;
 
@@ -34,7 +34,7 @@ function fmtClock(seconds) {
 
 function eventText(ev) {
   if (!ev) return null;
-  if (ev.kind === 'kickoff') return 'KICK-OFF  —  RED FC';
+  if (ev.kind === 'kickoff') return `KICK-OFF  —  ${TEAMS[ev.team].full}`;
   const team = TEAMS[ev.team];
   const num = ev.num ? ` #${ev.num}` : '';
   return `GOAL!  ${team.full}${num}  —  ${fmtClock(ev.clock)}`;
@@ -50,12 +50,40 @@ export function render(ctx, world) {
   drawParticles(ctx, world);
   drawHud(ctx, world);
   if (world.state === 'title') drawTitle(ctx, world);
-  else if (world.state === 'kickoff') drawBanner(ctx, 'KICK-OFF', 'RED FC  vs  BLUE FC');
+  else if (world.state === 'select') drawSelect(ctx, world);
+  else if (world.state === 'kickoff') drawBanner(ctx, 'KICK-OFF', `${TEAMS[world.humanTeam].full}  vs  ${TEAMS[world.humanTeam === 'red' ? 'blue' : 'red'].full}`);
   else if (world.state === 'goal') drawGoalBanner(ctx, world);
   else if (world.state === 'fulltime') drawFullTime(ctx, world);
   if (world.shotFlash > 0) {
     ctx.fillStyle = `rgba(255,255,255,${world.shotFlash * 2})`;
     ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// Soft light cones from the four corner floodlight towers toward the
+// pitch centre. Peak alpha is low on purpose — light, not haze.
+function drawBeams(ctx, peak) {
+  for (const [lx, ly] of [[64, 34], [W - 64, 34], [64, H - 34], [W - 64, H - 34]]) {
+    const dx = CX - lx;
+    const dy = CY - ly;
+    const d = Math.hypot(dx, dy);
+    const ux = dx / d;
+    const uy = dy / d;
+    const px = -uy;
+    const py = ux;
+    const fx = lx + ux * (d + 180);
+    const fy = ly + uy * (d + 180);
+    const spread = 150;
+    const g = ctx.createLinearGradient(lx, ly, fx, fy);
+    g.addColorStop(0, `rgba(255,244,200,${peak})`);
+    g.addColorStop(1, 'rgba(255,244,200,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.lineTo(fx + px * spread, fy + py * spread);
+    ctx.lineTo(fx - px * spread, fy - py * spread);
+    ctx.closePath();
+    ctx.fill();
   }
 }
 
@@ -113,10 +141,43 @@ function drawStadium(ctx, world, t) {
     ctx.stroke();
   }
 
-  // Advertising boards between the stands and the pitch.
+  // Advertising boards between the stands and the pitch: a dark band split
+  // into coloured boards with readable copy along the top and bottom, and
+  // rotated copy down the sides. The goals paint over the boards later.
   ctx.fillStyle = '#1b2440';
   rr(ctx, PITCH.x - 22, PITCH.y - 22, PITCH.w + 44, PITCH.h + 44, 8);
   ctx.fill();
+  const boardSeg = (x, y, w, h, board, rot, noText) => {
+    ctx.fillStyle = board.bg;
+    ctx.fillRect(x, y, w, h);
+    if (noText) return;
+    ctx.save();
+    ctx.translate(x + w / 2, y + h / 2);
+    if (rot) ctx.rotate(rot);
+    ctx.fillStyle = board.fg;
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(board.text, 0, 0);
+    ctx.restore();
+  };
+  const segW = PITCH.w / AD_BOARDS.length;
+  for (let i = 0; i < AD_BOARDS.length; i++) {
+    // The scoreboard (x 360..920) sits over the middle of the top boards:
+    // only the two end boards' text is fully clear of it, so the middle
+    // boards stay plain colour — a board with its text cut mid-word would
+    // look broken. The bottom row has no scoreboard over it, so all six
+    // boards there carry their copy.
+    const topClear = i === 0 || i === AD_BOARDS.length - 1;
+    boardSeg(PITCH.x + i * segW, PITCH.y - 22, segW, 22, AD_BOARDS[i], 0, !topClear);
+    boardSeg(PITCH.x + i * segW, PITCH.y + PITCH.h, segW, 22, AD_BOARDS[(i + 3) % AD_BOARDS.length], 0, false);
+  }
+  const segH = PITCH.h / 3;
+  const sideBoards = [AD_BOARDS[1], AD_BOARDS[0], AD_BOARDS[5]];
+  for (let i = 0; i < 3; i++) {
+    boardSeg(PITCH.x - 22, PITCH.y + i * segH, 22, segH, sideBoards[i], -Math.PI / 2);
+    boardSeg(PITCH.x + PITCH.w, PITCH.y + i * segH, 22, segH, sideBoards[(i + 1) % 3], Math.PI / 2);
+  }
 
   // Flags planted in the top and bottom stands, waving.
   for (const f of world.crowdFlags) {
@@ -156,6 +217,9 @@ function drawStadium(ctx, world, t) {
     }
   }
   ctx.globalAlpha = 1;
+
+  // Floodlight beams washing over the stands.
+  drawBeams(ctx, 0.08);
 
   // Floodlight towers at the corners (pole + lamp head).
   for (const [lx, ly] of [[64, 34], [W - 64, 34], [64, H - 34], [W - 64, H - 34]]) {
@@ -239,6 +303,8 @@ function drawPitch(ctx, world, t) {
     ctx.arc(x0, cyBot, 18, left ? -Math.PI / 2 : Math.PI, left ? 0 : -Math.PI / 2);
     ctx.stroke();
   }
+  // A faint pass of the floodlight beams over the grass itself.
+  drawBeams(ctx, 0.045);
 }
 
 function drawGoals(ctx) {
@@ -301,16 +367,17 @@ function drawPlayers(ctx, world, t) {
     const ang = diving && (p.vx !== 0 || p.vy !== 0)
       ? Math.atan2(p.vy, p.vx)
       : Math.atan2(p.fy, p.fx);
-    // Running legs swing; idle players just sway.
+    // Running legs swing hard; idle players just sway.
     const swing = speed > 30
-      ? Math.sin(t * 14 + p.wobble) * 3.2
-      : Math.sin(t * 2 + p.wobble) * 0.8;
+      ? Math.sin(t * 14 + p.wobble) * 4.6
+      : Math.sin(t * 2 + p.wobble) * 1.0;
     const stretch = diving ? 1.5 : 1; // a diving keeper lies flat
 
-    // Shadow on the grass (unrotated).
-    ctx.fillStyle = 'rgba(0,0,0,0.30)';
+    // Shadow on the grass (unrotated) — strong enough to lift the player
+    // off the turf at a glance.
+    ctx.fillStyle = 'rgba(0,0,0,0.38)';
     ctx.beginPath();
-    ctx.ellipse(p.x + 2, p.y + PLAYER_R * 0.72, PLAYER_R * (diving ? 1.3 : 0.95), PLAYER_R * 0.38, 0, 0, TAU);
+    ctx.ellipse(p.x + 3, p.y + PLAYER_R * 0.78, PLAYER_R * (diving ? 1.35 : 1.05), PLAYER_R * 0.42, 0, 0, TAU);
     ctx.fill();
 
     // The little footballer, drawn in local space where +x is his facing.
@@ -320,8 +387,8 @@ function drawPlayers(ctx, world, t) {
     // Boots, trailing behind, alternating with the run.
     ctx.fillStyle = '#1c1c22';
     ctx.beginPath();
-    ctx.ellipse(-11 * stretch, -5 + swing, 4.5, 2.6, 0, 0, TAU);
-    ctx.ellipse(-11 * stretch, 5 - swing, 4.5, 2.6, 0, 0, TAU);
+    ctx.ellipse(-12 * stretch, -5 + swing, 5.2, 3.0, 0, 0, TAU);
+    ctx.ellipse(-12 * stretch, 5 - swing, 5.2, 3.0, 0, 0, TAU);
     ctx.fill();
     // Shorts.
     ctx.fillStyle = team.dark;
@@ -405,10 +472,10 @@ function drawBall(ctx, world) {
       ctx.fill();
     }
   }
-  // Shadow.
-  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  // Shadow — stronger, so the ball pops off the grass.
+  ctx.fillStyle = 'rgba(0,0,0,0.42)';
   ctx.beginPath();
-  ctx.ellipse(b.x + 3, b.y + BALL_R * 0.8, BALL_R * 1.05, BALL_R * 0.45, 0, 0, TAU);
+  ctx.ellipse(b.x + 3, b.y + BALL_R * 0.8, BALL_R * 1.15, BALL_R * 0.5, 0, 0, TAU);
   ctx.fill();
   // Ball: white with black pentagon patches, rolling with the ball.
   const roll = b.x * 0.05 + b.y * 0.03;
@@ -603,10 +670,97 @@ function drawTitle(ctx, world) {
   ctx.stroke();
   ctx.fillStyle = '#ffd166';
   ctx.font = 'bold 24px system-ui, sans-serif';
-  ctx.fillText('Press ENTER or click to kick off', CX, 557);
+  ctx.fillText('Press ENTER or click to pick your side', CX, 557);
   ctx.fillStyle = 'rgba(255,255,255,0.45)';
   ctx.font = '14px system-ui, sans-serif';
   ctx.fillText('5 v 5  ·  3:00 on the clock  ·  most goals wins', CX, 606);
+}
+
+function drawSelect(ctx, world) {
+  ctx.fillStyle = 'rgba(5,8,18,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  const rects = world.selectRects();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Pick your side.
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.letterSpacing = '5px';
+  ctx.fillText('PICK YOUR SIDE', CX, 148);
+  ctx.letterSpacing = '0px';
+  const sides = [
+    { key: 'red', name: 'RED FC', sub: 'Attack right  →', chip: '#e5484d', txt: '#ff6b6b' },
+    { key: 'blue', name: 'BLUE FC', sub: '←  Attack left', chip: '#3e7bfa', txt: '#6ea8ff' },
+  ];
+  rects.side.forEach((r, i) => {
+    const s = sides[i];
+    const selected = world.selSide === i;
+    ctx.fillStyle = selected ? 'rgba(24,32,58,0.95)' : 'rgba(8,12,26,0.85)';
+    rr(ctx, r.x, r.y, r.w, r.h, 14);
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffd166' : 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = selected ? 3 : 2;
+    ctx.stroke();
+    ctx.fillStyle = s.chip;
+    ctx.beginPath();
+    ctx.arc(r.x + 44, r.y + r.h / 2, 16, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = s.txt;
+    ctx.font = 'bold 34px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(s.name, r.x + 72, r.y + 44);
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillText(s.sub, r.x + 72, r.y + 80);
+    if (selected) {
+      ctx.fillStyle = '#ffd166';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('✓ YOUR SIDE', r.x + r.w - 16, r.y + 22);
+    }
+    ctx.textAlign = 'center';
+  });
+
+  // Difficulty.
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 24px system-ui, sans-serif';
+  ctx.letterSpacing = '5px';
+  ctx.fillText('DIFFICULTY', CX, 372);
+  ctx.letterSpacing = '0px';
+  const diffs = [
+    { key: 'amateur', sub: 'Relaxed AI' },
+    { key: 'pro', sub: 'Even match' },
+    { key: 'legend', sub: 'Clinical AI' },
+  ];
+  rects.diff.forEach((r, i) => {
+    const selected = world.selDiff === i;
+    ctx.fillStyle = selected ? 'rgba(24,32,58,0.95)' : 'rgba(8,12,26,0.85)';
+    rr(ctx, r.x, r.y, r.w, r.h, 12);
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffd166' : 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = selected ? 3 : 2;
+    ctx.stroke();
+    ctx.fillStyle = selected ? '#ffd166' : '#ffffff';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillText(DIFFICULTY[diffs[i].key].label, r.x + r.w / 2, r.y + 22);
+    ctx.fillStyle = 'rgba(255,255,255,0.65)';
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillText(diffs[i].sub, r.x + r.w / 2, r.y + 46);
+  });
+
+  // Kick off.
+  const c = rects.confirm;
+  ctx.fillStyle = '#ffd166';
+  rr(ctx, c.x, c.y, c.w, c.h, 28);
+  ctx.fill();
+  ctx.fillStyle = '#1b2440';
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.fillText('KICK OFF  →', CX, c.y + c.h / 2 + 1);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText('← → pick side   ·   ↑ ↓ difficulty   ·   ENTER kick off   ·   or click', CX, 612);
 }
 
 function drawFullTime(ctx, world) {
@@ -620,16 +774,16 @@ function drawFullTime(ctx, world) {
   ctx.fillStyle = 'rgba(255,255,255,0.7)';
   ctx.font = 'bold 22px system-ui, sans-serif';
   ctx.letterSpacing = '6px';
-  ctx.fillText('FULL TIME', CX, 190);
+  ctx.fillText('FULL TIME', CX, 138);
   ctx.letterSpacing = '0px';
   ctx.fillStyle = color;
   ctx.font = 'bold 78px system-ui, sans-serif';
-  ctx.fillText(title, CX, 268);
+  ctx.fillText(title, CX, 200);
   ctx.fillStyle = '#ffd166';
-  ctx.fillRect(CX - 130, 312, 260, 2);
+  ctx.fillRect(CX - 130, 238, 260, 2);
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 44px system-ui, sans-serif';
-  ctx.fillText(`RED  ${world.score.red}  -  ${world.score.blue}  BLUE`, CX, 348);
+  ctx.fillText(`RED  ${world.score.red}  -  ${world.score.blue}  BLUE`, CX, 272);
   const line = r === 'win'
     ? 'The floodlights belong to RED tonight.'
     : r === 'loss'
@@ -637,9 +791,54 @@ function drawFullTime(ctx, world) {
       : 'Nothing between the sides after 3 minutes.';
   ctx.fillStyle = 'rgba(255,255,255,0.8)';
   ctx.font = '20px system-ui, sans-serif';
-  ctx.fillText(line, CX, 408);
+  ctx.fillText(line, CX, 306);
+
+  // Match stats panel.
+  const px = CX - 330;
+  const py = 330;
+  ctx.fillStyle = 'rgba(8,12,26,0.88)';
+  rr(ctx, px, py, 660, 182, 14);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 16px system-ui, sans-serif';
+  ctx.letterSpacing = '4px';
+  ctx.fillText('MATCH STATS', CX, py + 24);
+  ctx.letterSpacing = '0px';
+  const rows = [
+    { label: 'SHOTS', red: world.stats.shots.red, blue: world.stats.shots.blue },
+    { label: 'ON TARGET', red: world.stats.onTarget.red, blue: world.stats.onTarget.blue },
+    { label: 'POSSESSION', red: `${world.possessionPct('red')}%`, blue: `${world.possessionPct('blue')}%` },
+  ];
+  rows.forEach((row, i) => {
+    const y = py + 58 + i * 32;
+    ctx.fillStyle = '#ff6b6b';
+    ctx.font = 'bold 21px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(String(row.red), px + 30, y);
+    ctx.fillStyle = 'rgba(255,255,255,0.65)';
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(row.label, CX, y);
+    ctx.fillStyle = '#6ea8ff';
+    ctx.font = 'bold 21px system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(String(row.blue), px + 630, y);
+  });
+  const top = world.topScorer();
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 17px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    top ? `TOP SCORER — ${TEAMS[top.team].full} #${top.num}  (${top.goals} goal${top.goals > 1 ? 's' : ''})`
+      : 'TOP SCORER — nobody scored',
+    CX, py + 158,
+  );
+
   // Play-again prompt — always visible, it is the closing shot.
   ctx.fillStyle = '#ffd166';
   ctx.font = 'bold 24px system-ui, sans-serif';
-  ctx.fillText('Press ENTER or click to play again', CX, 500);
+  ctx.fillText('Press ENTER or click to play again', CX, 556);
 }

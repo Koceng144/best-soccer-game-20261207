@@ -2,7 +2,7 @@
 // the state machine (title -> kickoff -> play -> goal -> ... -> full time).
 import {
   PITCH, CX, CY, GOAL, MATCH_SECONDS, PLAYER_R, BALL_R,
-  SPEED, BALL, TEAMS, FORMATION,
+  SPEED, BALL, TEAMS, FORMATION, DIFFICULTY, DIFFICULTY_KEYS,
 } from './config.js';
 
 const TAU = Math.PI * 2;
@@ -54,6 +54,11 @@ export class World {
     this.scorer = null; // team key that scored last
     this.scorerNum = null; // shirt number of the last scorer
     this.lastEvent = null; // { kind: 'kickoff'|'goal', team, num, clock } for the HUD story line
+    this.humanTeam = 'red'; // the side the human plays, picked on the select screen
+    this.difficulty = 'pro'; // 'amateur' | 'pro' | 'legend'
+    this.selSide = 0; // select screen cursor: 0 = RED, 1 = BLUE
+    this.selDiff = 1; // select screen cursor: index into DIFFICULTY_KEYS
+    this.stats = this._freshStats();
     this.particles = [];
     this.crowdExcite = 0;
     this.shotFlash = 0;
@@ -61,6 +66,47 @@ export class World {
     this.crowd = this._makeCrowd();
     this.crowdFlags = this._makeCrowdFlags();
     this.resetMatch();
+  }
+
+  // ---- stats -------------------------------------------------------------
+
+  _freshStats() {
+    return {
+      shots: { red: 0, blue: 0 },
+      onTarget: { red: 0, blue: 0 },
+      possTime: { red: 0, blue: 0 },
+      scorers: { red: {}, blue: {} }, // shirt number -> goals
+    };
+  }
+
+  // A shot is on target when it reaches the goal (a goal) or the keeper has
+  // to deal with it (a save or a smother). Shots that miss the mouth
+  // entirely are off target. One shot counts at most once: the flag resets
+  // on every new kick and every pickup.
+  _countOnTarget(shootingTeam) {
+    if (this.ball.shotCounted) return;
+    this.ball.shotCounted = true;
+    this.stats.onTarget[shootingTeam] = (this.stats.onTarget[shootingTeam] || 0) + 1;
+  }
+
+  topScorer() {
+    let best = null;
+    for (const team of ['red', 'blue']) {
+      for (const [num, goals] of Object.entries(this.stats.scorers[team])) {
+        if (!best || goals > best.goals) best = { team, num: Number(num), goals };
+      }
+    }
+    return best;
+  }
+
+  possessionPct(team) {
+    const total = this.stats.possTime.red + this.stats.possTime.blue;
+    if (total <= 0) return 50;
+    return Math.round((this.stats.possTime[team] / total) * 100);
+  }
+
+  diff() {
+    return DIFFICULTY[this.difficulty] || DIFFICULTY.pro;
   }
 
   // ---- setup -------------------------------------------------------------
@@ -134,6 +180,7 @@ export class World {
     this.scorer = null;
     this.scorerNum = null;
     this.lastEvent = null;
+    this.stats = this._freshStats();
     this.particles = [];
     this.crowdExcite = 0;
     this.placeFormation();
@@ -147,8 +194,8 @@ export class World {
   startMatch() {
     this.audio.ensure();
     this.resetMatch();
-    this.lastEvent = { kind: 'kickoff', team: 'red', num: null, clock: MATCH_SECONDS };
-    this.resetKickoff('red');
+    this.lastEvent = { kind: 'kickoff', team: this.humanTeam, num: null, clock: MATCH_SECONDS };
+    this.resetKickoff(this.humanTeam);
     this.audio.whistle('kickoff');
   }
 
@@ -197,15 +244,16 @@ export class World {
     return TEAMS[teamKey].attack === 1 ? PITCH.x : PITCH.x + PITCH.w;
   }
 
-  // The human controls the ball carrier when RED has the ball, otherwise
-  // the RED outfield player nearest the ball. The keeper is never human.
+  // The human controls the ball carrier when their team has the ball,
+  // otherwise the human team's outfield player nearest the ball. The
+  // keeper is never human.
   setControl() {
     let next = null;
     const carrier = this.ball.owner;
-    if (carrier && carrier.team === 'red') next = carrier;
+    if (carrier && carrier.team === this.humanTeam) next = carrier;
     else {
       let best = Infinity;
-      for (const p of this.teamOf('red')) {
+      for (const p of this.teamOf(this.humanTeam)) {
         if (p.role === 'GK') continue;
         const d = dist(p.x, p.y, this.ball.x, this.ball.y);
         if (d < best) { best = d; next = p; }
@@ -225,6 +273,7 @@ export class World {
     const d = len(dirX, dirY) || 1;
     this.ball.owner = null;
     from.hasBall = false;
+    this.ball.shotCounted = false; // a new shot starts a fresh on-target chance
     this.ball.vx = (dirX / d) * power;
     this.ball.vy = (dirY / d) * power;
     this.ball.lastTouch = from;
@@ -236,6 +285,7 @@ export class World {
 
   shoot(from, charge) {
     const power = BALL.kickMin + (BALL.kickMax - BALL.kickMin) * charge;
+    this.stats.shots[from.team] = (this.stats.shots[from.team] || 0) + 1;
     // Aim at the goal mouth, never over it: the shot always travels toward
     // the goal, and the vertical aim key picks the corner — push up for the
     // top corner, down for the bottom one, nothing for the middle. A charged
@@ -322,6 +372,18 @@ export class World {
     this.scorer = teamKey;
     const shooter = this.ball.lastTouch;
     this.scorerNum = shooter ? shooter.num : null;
+    if (shooter) {
+      const sc = this.stats.scorers[teamKey];
+      sc[shooter.num] = (sc[shooter.num] || 0) + 1;
+    }
+    // A goal is on target by definition.
+    this._countOnTarget(teamKey);
+    // A goal without a registered shot (a pass rolling in, an own goal, or
+    // a placed ball in tests) still counts as a shot, so shots never fall
+    // below on-target.
+    if (this.stats.shots[teamKey] < this.stats.onTarget[teamKey]) {
+      this.stats.shots[teamKey] = this.stats.onTarget[teamKey];
+    }
     this.lastEvent = { kind: 'goal', team: teamKey, num: this.scorerNum, clock: this.clock };
     this.goalMsg = teamKey === 'red' ? 'GOAL! RED!' : 'GOAL! BLUE!';
     this.state = 'goal';
@@ -352,6 +414,58 @@ export class World {
     this.audio.cheer();
   }
 
+  // ---- select screen -----------------------------------------------------
+
+  // Geometry of the select screen, shared by the update (hit-testing) and
+  // the renderer (drawing) so they can never drift apart.
+  selectRects() {
+    return {
+      side: [
+        { x: 280, y: 196, w: 300, h: 120 },
+        { x: 700, y: 196, w: 300, h: 120 },
+      ],
+      diff: [
+        { x: 290, y: 396, w: 200, h: 64 },
+        { x: 540, y: 396, w: 200, h: 64 },
+        { x: 790, y: 396, w: 200, h: 64 },
+      ],
+      confirm: { x: 480, y: 516, w: 320, h: 56 },
+    };
+  }
+
+  _applySelection() {
+    this.humanTeam = this.selSide === 0 ? 'red' : 'blue';
+    this.difficulty = DIFFICULTY_KEYS[this.selDiff];
+  }
+
+  _updateSelect(dt, input) {
+    this._idleSway(dt);
+    const rects = this.selectRects();
+    const hit = (r) => input.mouse.x >= r.x && input.mouse.x <= r.x + r.w
+      && input.mouse.y >= r.y && input.mouse.y <= r.y + r.h;
+    if (input.pressed('ArrowLeft') || input.pressed('KeyA')) this.selSide = 0;
+    if (input.pressed('ArrowRight') || input.pressed('KeyD')) this.selSide = 1;
+    if (input.pressed('ArrowUp') || input.pressed('KeyW')) {
+      this.selDiff = Math.max(0, this.selDiff - 1);
+    }
+    if (input.pressed('ArrowDown') || input.pressed('KeyS')) {
+      this.selDiff = Math.min(DIFFICULTY_KEYS.length - 1, this.selDiff + 1);
+    }
+    if (input.mouse.clicked) {
+      rects.side.forEach((r, i) => { if (hit(r)) this.selSide = i; });
+      rects.diff.forEach((r, i) => { if (hit(r)) this.selDiff = i; });
+      if (hit(rects.confirm)) {
+        this._applySelection();
+        this.startMatch();
+        return;
+      }
+    }
+    if (input.pressed('Enter')) {
+      this._applySelection();
+      this.startMatch();
+    }
+  }
+
   // ---- per-frame update --------------------------------------------------
 
   update(dt, input) {
@@ -362,7 +476,14 @@ export class World {
 
     if (this.state === 'title') {
       this._idleSway(dt);
-      if (input.pressed('Enter') || input.mouse.clicked) this.startMatch();
+      if (input.pressed('Enter') || input.mouse.clicked) {
+        this.state = 'select';
+        this.stateT = 0;
+      }
+      return;
+    }
+    if (this.state === 'select') {
+      this._updateSelect(dt, input);
       return;
     }
     if (this.state === 'fulltime') {
@@ -412,6 +533,11 @@ export class World {
   }
 
   _updatePlay(dt, input) {
+    // Possession: the clock runs for the team holding the ball.
+    if (this.ball.owner) {
+      this.stats.possTime[this.ball.owner.team] =
+        (this.stats.possTime[this.ball.owner.team] || 0) + dt;
+    }
     const ctrl = this.controlled();
     this._aimX = 0; this._aimY = 0;
 
@@ -591,6 +717,7 @@ export class World {
     }
     // A fast ball deflects off bodies instead of being trapped, and stays
     // live for a beat after the deflection (no instant vacuum catch).
+    // A deflection off the keeper is a save: the shot was on target.
     if (len(b.vx, b.vy) >= 260) {
       for (const p of this.players) {
         const d = dist(b.x, b.y, p.x, p.y);
@@ -599,6 +726,9 @@ export class World {
           const ny = (b.y - p.y) / d;
           const dot = b.vx * nx + b.vy * ny;
           if (dot < 0) {
+            if (p.role === 'GK' && b.lastTouch && b.lastTouch.team !== p.team) {
+              this._countOnTarget(b.lastTouch.team);
+            }
             b.vx -= 1.6 * dot * nx;
             b.vy -= 1.6 * dot * ny;
             b.vx *= 0.55; b.vy *= 0.55;
@@ -615,6 +745,7 @@ export class World {
     p.hasBall = true;
     this.ball.receiver = null;
     this.ball.lastTouch = p;
+    this.ball.shotCounted = false; // a pickup ends the shot's on-target chance
     this.ball.vx = 0;
     this.ball.vy = 0;
   }
@@ -626,7 +757,8 @@ export class World {
     const dy = ty - p.y;
     const d = len(dx, dy);
     if (d < 4) { p.vx = 0; p.vy = 0; return; }
-    const s = Math.min(speed, d * 6);
+    // Difficulty scales every AI movement (this helper is only used by AI).
+    const s = Math.min(speed * this.diff().aiSpeed, d * 6);
     p.vx = (dx / d) * s;
     p.vy = (dy / d) * s;
     p.fx = dx / d; p.fy = dy / d;
@@ -716,7 +848,8 @@ export class World {
       if (towardGoal && close) {
         const t = (gx - b.x) / (b.vx || 1);
         if (t > 0 && t < 0.9) {
-          const py = b.y + b.vy * t + (this.rng() - 0.5) * 90;
+          // Difficulty widens or tightens the keeper's corner guess.
+          const py = b.y + b.vy * t + (this.rng() - 0.5) * 90 * this.diff().keeperErr;
           if (Math.abs(py - CY) < GOAL.mouth / 2 + 46) {
             p.diveT = 0.38;
             p.diveTX = lineX;
@@ -733,7 +866,9 @@ export class World {
     }
     if (p.diveT <= 0) this._moveToward(p, lineX, targetY, dt, SPEED.gk);
     // Smother a slow ball that reaches the keeper, then punt it upfield.
+    // If the ball came from the opponent, that was a shot on target.
     if (!b.owner && len(b.vx, b.vy) < 260 && dist(b.x, b.y, p.x, p.y) < PLAYER_R + BALL_R + 4 && p.kickCd <= 0) {
+      if (b.lastTouch && b.lastTouch.team !== p.team) this._countOnTarget(b.lastTouch.team);
       this._giveBall(p);
       p.decideT = 0.6;
     }
@@ -752,10 +887,12 @@ export class World {
 
   _aiShoot(p, goalX) {
     // Aim at the mouth with error; a far shot is weaker and wilder.
+    // Difficulty widens or tightens the error.
     const d = dist(p.x, p.y, goalX, CY);
-    const err = (this.rng() - 0.5) * (d < 200 ? 70 : 130);
+    const err = (this.rng() - 0.5) * (d < 200 ? 70 : 130) * this.diff().aiErr;
     const ty = clamp(CY + err, CY - GOAL.mouth / 2 + 8, CY + GOAL.mouth / 2 - 8);
     const power = clamp(560 + (300 - d) * 0.5, 480, 720);
+    this.stats.shots[p.team] = (this.stats.shots[p.team] || 0) + 1;
     this.kickBall(p, goalX - p.x, ty - p.y, power);
   }
 
@@ -821,6 +958,13 @@ export class World {
       this.state = 'fulltime';
       this.score = { red: 3, blue: 2 };
       this.clock = 0;
+      // A finished match's stats, so the screenshot shows real numbers.
+      this.stats = {
+        shots: { red: 9, blue: 7 },
+        onTarget: { red: 5, blue: 4 },
+        possTime: { red: 96, blue: 84 },
+        scorers: { red: { 4: 2, 2: 1 }, blue: { 5: 1, 3: 1 } },
+      };
     }
     // 'start' (or anything else) leaves the title screen as resetMatch set it.
   }
