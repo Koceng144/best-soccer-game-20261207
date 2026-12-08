@@ -52,32 +52,59 @@ export class World {
     this.stateT = 0;
     this.charge = 0;
     this.scorer = null; // team key that scored last
+    this.scorerNum = null; // shirt number of the last scorer
+    this.lastEvent = null; // { kind: 'kickoff'|'goal', team, num, clock } for the HUD story line
     this.particles = [];
     this.crowdExcite = 0;
     this.shotFlash = 0;
     this.goalMsg = '';
     this.crowd = this._makeCrowd();
+    this.crowdFlags = this._makeCrowdFlags();
     this.resetMatch();
   }
 
   // ---- setup -------------------------------------------------------------
 
   _makeCrowd() {
-    // Deterministic crowd dots in the stands band around the pitch.
+    // Deterministic crowd in the stands band around the pitch, in three
+    // tiers per side (a dark gap reads between the tiers). Each dot carries
+    // `w`, the coordinate the goal wave travels along (x for the top/bottom
+    // stands, y for the side stands).
     const dots = [];
     const band = 46;
     const cols = ['#f5d76e', '#e8e8e8', '#ff8a80', '#80d8ff', '#a5d6a7', '#ce93d8', '#fff176'];
-    for (let x = PITCH.x - band; x < PITCH.x + PITCH.w + band; x += 13) {
-      for (const y of [PITCH.y - band + 8, PITCH.y - band + 24, PITCH.y + PITCH.h + band - 24, PITCH.y + PITCH.h + band - 8]) {
-        if (this.rng() < 0.82) dots.push({ x: x + this.rng() * 8, y: y + this.rng() * 6, c: cols[(this.rng() * cols.length) | 0], ph: this.rng() * TAU });
+    const push = (x, y, w) => {
+      if (this.rng() < 0.86) dots.push({ x: x + this.rng() * 6, y: y + this.rng() * 4, c: cols[(this.rng() * cols.length) | 0], ph: this.rng() * TAU, w });
+    };
+    for (let x = PITCH.x - band; x < PITCH.x + PITCH.w + band; x += 10) {
+      for (const dy of [9, 21, 33]) {
+        push(x, PITCH.y - band + dy, x);
+        push(x, PITCH.y + PITCH.h + band - dy, x);
       }
     }
-    for (let y = PITCH.y; y < PITCH.y + PITCH.h; y += 13) {
-      for (const x of [PITCH.x - band + 8, PITCH.x - band + 24, PITCH.x + PITCH.w + band - 24, PITCH.x + PITCH.w + band - 8]) {
-        if (this.rng() < 0.82) dots.push({ x: x + this.rng() * 8, y: y + this.rng() * 6, c: cols[(this.rng() * cols.length) | 0], ph: this.rng() * TAU });
+    for (let y = PITCH.y; y < PITCH.y + PITCH.h; y += 10) {
+      for (const dx of [9, 21, 33]) {
+        push(PITCH.x - band + dx, y, y);
+        push(PITCH.x + PITCH.w + band - dx, y, y);
       }
     }
     return dots;
+  }
+
+  _makeCrowdFlags() {
+    // A few flags planted in the top and bottom stands, waving on goals.
+    const flags = [];
+    const flagCols = ['#e5484d', '#3e7bfa', '#ffd166', '#ffffff', '#7dd3fc'];
+    for (let i = 0; i < 18; i++) {
+      const top = i % 2 === 0;
+      flags.push({
+        x: PITCH.x + 50 + this.rng() * (PITCH.w - 100),
+        y: top ? PITCH.y - 26 : PITCH.y + PITCH.h + 26,
+        c: flagCols[(this.rng() * flagCols.length) | 0],
+        ph: this.rng() * TAU,
+      });
+    }
+    return flags;
   }
 
   formationPos(teamKey, i) {
@@ -105,6 +132,8 @@ export class World {
     this.clock = MATCH_SECONDS;
     this.charge = 0;
     this.scorer = null;
+    this.scorerNum = null;
+    this.lastEvent = null;
     this.particles = [];
     this.crowdExcite = 0;
     this.placeFormation();
@@ -118,6 +147,7 @@ export class World {
   startMatch() {
     this.audio.ensure();
     this.resetMatch();
+    this.lastEvent = { kind: 'kickoff', team: 'red', num: null, clock: MATCH_SECONDS };
     this.resetKickoff('red');
     this.audio.whistle('kickoff');
   }
@@ -290,6 +320,9 @@ export class World {
   goalScored(teamKey) {
     this.score[teamKey] += 1;
     this.scorer = teamKey;
+    const shooter = this.ball.lastTouch;
+    this.scorerNum = shooter ? shooter.num : null;
+    this.lastEvent = { kind: 'goal', team: teamKey, num: this.scorerNum, clock: this.clock };
     this.goalMsg = teamKey === 'red' ? 'GOAL! MERAH!' : 'GOAL! BIRU!';
     this.state = 'goal';
     this.stateT = 2.6;
@@ -298,15 +331,15 @@ export class World {
     this.audio.cheer();
     const gx = teamKey === 'red' ? PITCH.x + PITCH.w : PITCH.x;
     const colors = ['#e5484d', '#3e7bfa', '#ffd166', '#ffffff', '#7dd3fc'];
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 180; i++) {
       this.particles.push({
-        x: gx + (this.rng() - 0.5) * 60,
-        y: CY + (this.rng() - 0.5) * 120,
+        x: gx + (this.rng() - 0.5) * 120,
+        y: CY + (this.rng() - 0.5) * 180,
         vx: (this.rng() - 0.5) * 420,
         vy: -80 - this.rng() * 320,
         c: colors[(this.rng() * colors.length) | 0],
-        life: 2.4 + this.rng() * 0.8,
-        size: 3 + this.rng() * 4,
+        life: 3.4 + this.rng() * 1.2,
+        size: 4 + this.rng() * 5,
       });
     }
   }
@@ -748,6 +781,7 @@ export class World {
       this.state = 'play';
       this.score = { red: 1, blue: 0 };
       this.clock = 107;
+      this.lastEvent = { kind: 'goal', team: 'red', num: 5, clock: 145 };
       // A live attack: MERAH's forward dribbling at the BIRU box.
       const fwd = this.players.find((p) => p.team === 'red' && p.role === 'FWD' && p.num === 5);
       fwd.x = 880; fwd.y = 330; fwd.fx = 1; fwd.fy = 0;
@@ -763,6 +797,8 @@ export class World {
       this.score = { red: 2, blue: 1 };
       this.clock = 64;
       this.scorer = 'red';
+      this.scorerNum = 4;
+      this.lastEvent = { kind: 'goal', team: 'red', num: 4, clock: 64 };
       this.goalMsg = 'GOAL! MERAH!';
       this.crowdExcite = 1;
       this.ball.owner = null;
@@ -770,15 +806,15 @@ export class World {
       this.ball.y = CY - 30;
       this.ball.vx = 30; this.ball.vy = -10;
       const colors = ['#e5484d', '#3e7bfa', '#ffd166', '#ffffff', '#7dd3fc'];
-      for (let i = 0; i < 90; i++) {
+      for (let i = 0; i < 180; i++) {
         this.particles.push({
-          x: PITCH.x + PITCH.w + (this.rng() - 0.5) * 60,
-          y: CY + (this.rng() - 0.5) * 120,
+          x: PITCH.x + PITCH.w + (this.rng() - 0.5) * 120,
+          y: CY + (this.rng() - 0.5) * 180,
           vx: (this.rng() - 0.5) * 420,
           vy: -80 - this.rng() * 320,
           c: colors[(this.rng() * colors.length) | 0],
-          life: 2.4 + this.rng() * 0.8,
-          size: 3 + this.rng() * 4,
+          life: 3.4 + this.rng() * 1.2,
+          size: 4 + this.rng() * 5,
         });
       }
     } else if (shot === 'end') {
