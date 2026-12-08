@@ -35,6 +35,7 @@ function fmtClock(seconds) {
 function eventText(ev) {
   if (!ev) return null;
   if (ev.kind === 'kickoff') return `KICK-OFF  —  ${TEAMS[ev.team].full}`;
+  if (ev.kind === 'golden') return 'GOLDEN GOAL  —  NEXT GOAL WINS';
   const team = TEAMS[ev.team];
   const num = ev.num ? ` #${ev.num}` : '';
   return `GOAL!  ${team.full}${num}  —  ${fmtClock(ev.clock)}`;
@@ -45,15 +46,22 @@ export function render(ctx, world) {
   drawStadium(ctx, world, t);
   drawPitch(ctx, world, t);
   drawGoals(ctx);
-  drawPlayers(ctx, world, t);
-  drawBall(ctx, world);
+  // Title screen: the players stay hidden behind the dark overlay, so the
+  // "Aftertouch" line never overlaps them.
+  if (world.state !== 'title') {
+    drawPlayers(ctx, world, t);
+    drawBall(ctx, world);
+  }
   drawParticles(ctx, world);
   drawHud(ctx, world);
   if (world.state === 'title') drawTitle(ctx, world);
   else if (world.state === 'select') drawSelect(ctx, world);
   else if (world.state === 'kickoff') drawBanner(ctx, 'KICK-OFF', `${TEAMS[world.humanTeam].full}  vs  ${TEAMS[world.humanTeam === 'red' ? 'blue' : 'red'].full}`);
   else if (world.state === 'goal') drawGoalBanner(ctx, world);
+  else if (world.state === 'replay') drawReplayTag(ctx, world);
+  else if (world.state === 'countdown') drawCountdown(ctx, world);
   else if (world.state === 'fulltime') drawFullTime(ctx, world);
+  if (world.paused) drawPaused(ctx, world);
   if (world.shotFlash > 0) {
     ctx.fillStyle = `rgba(255,255,255,${world.shotFlash * 2})`;
     ctx.fillRect(0, 0, W, H);
@@ -391,9 +399,11 @@ function drawPlayers(ctx, world, t) {
     ctx.fill();
 
     // The little footballer, drawn in local space where +x is his facing.
+    // Scaled up with PLAYER_R so a bigger radius means a bigger player.
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(ang);
+    ctx.scale(PLAYER_R / 14, PLAYER_R / 14);
     // Boots, trailing behind, alternating with the run.
     ctx.fillStyle = '#1c1c22';
     ctx.beginPath();
@@ -431,6 +441,15 @@ function drawPlayers(ctx, world, t) {
     ctx.arc(11 * stretch, 0, 5.5, Math.PI * 0.55, Math.PI * 1.45);
     ctx.closePath();
     ctx.fill();
+    // Facing indicator: a small trim-coloured chevron ahead of the head,
+    // so the direction he runs is readable at a glance.
+    ctx.fillStyle = team.trim;
+    ctx.beginPath();
+    ctx.moveTo(18 * stretch, -4);
+    ctx.lineTo(23 * stretch, 0);
+    ctx.lineTo(18 * stretch, 4);
+    ctx.closePath();
+    ctx.fill();
     // Keepers wear a bright sash across the jersey.
     if (p.role === 'GK') {
       ctx.strokeStyle = '#ffe66d';
@@ -465,6 +484,27 @@ function drawPlayers(ctx, world, t) {
       ctx.closePath();
       ctx.fill();
     }
+  }
+
+  // Pass preview: a dashed line from the carrier to the teammate X would
+  // find, and a thin ring on that teammate — shown before the pass.
+  const target = world.passTarget;
+  const carrier = world.controlled();
+  if (target && carrier && carrier.hasBall) {
+    ctx.save();
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = 'rgba(255,209,102,0.65)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(carrier.x, carrier.y);
+    ctx.lineTo(target.x, target.y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(target.x, target.y, PLAYER_R + 4, 0, TAU);
+    ctx.stroke();
   }
 }
 
@@ -559,9 +599,17 @@ function drawHud(ctx, world) {
   ctx.fillText(fmtClock(world.clock), CX, 56);
   // Event line: the last thing that happened, or the match facts.
   const ev = eventText(world.lastEvent);
-  ctx.fillStyle = world.lastEvent && world.lastEvent.kind === 'goal' ? '#ffd166' : 'rgba(255,255,255,0.75)';
+  ctx.fillStyle = world.lastEvent && (world.lastEvent.kind === 'goal' || world.lastEvent.kind === 'golden') ? '#ffd166' : 'rgba(255,255,255,0.75)';
   ctx.font = 'bold 13px system-ui, sans-serif';
   ctx.fillText(ev || '5 v 5  ·  3:00  ·  MOST GOALS WINS', CX, 76);
+
+  // Mute indicator, top-right.
+  if (world.audio.muted) {
+    ctx.fillStyle = '#ffd166';
+    ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('MUTED — M to unmute', W - 16, 24);
+  }
 
   // Shot charge bar (only while charging).
   if (world.charge > 0) {
@@ -581,11 +629,30 @@ function drawHud(ctx, world) {
     ctx.fillText('SHOT POWER', CX, H - 52);
   }
 
+  // Stamina bar: the controlled player's sprint fuel, bottom-left above
+  // the controls hint — clear of the ad boards and the shot bar.
+  const ctrl = world.controlled();
+  if ((world.state === 'play' || world.state === 'kickoff') && ctrl) {
+    const sx0 = 14;
+    const sy = H - 52;
+    ctx.fillStyle = 'rgba(8,12,26,0.8)';
+    rr(ctx, sx0 - 4, sy - 4, 168, 14, 7);
+    ctx.fill();
+    const sCol = ctrl.stamina > 0.5 ? '#7ddc8a' : ctrl.stamina > 0.25 ? '#ffd166' : '#ff6b6b';
+    ctx.fillStyle = sCol;
+    rr(ctx, sx0, sy, Math.max(6, 160 * ctrl.stamina), 6, 3);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('STAMINA', sx0, sy - 10);
+  }
+
   // Controls hint, bottom-left, small.
   ctx.textAlign = 'left';
   ctx.fillStyle = 'rgba(255,255,255,0.55)';
   ctx.font = '12px system-ui, sans-serif';
-  ctx.fillText('WASD / ARROWS move   ·   SPACE hold = shoot   ·   X pass   ·   SHIFT sprint', 14, H - 12);
+  ctx.fillText('WASD / ARROWS move   ·   SPACE hold = shoot   ·   X pass   ·   Z tackle   ·   SHIFT sprint   ·   M mute   ·   P pause', 14, H - 12);
 }
 
 function drawBanner(ctx, big, small) {
@@ -627,8 +694,52 @@ function drawGoalBanner(ctx, world) {
   ctx.restore();
 }
 
+function drawReplayTag(ctx, world) {
+  // The goal replay: the ball's trail from the attack, played back slow.
+  ctx.fillStyle = 'rgba(8,12,26,0.75)';
+  rr(ctx, CX - 90, 100, 180, 36, 18);
+  ctx.fill();
+  ctx.strokeStyle = '#ffd166';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('REPLAY', CX, 119);
+}
+
+function drawCountdown(ctx, world) {
+  const n = Math.max(1, Math.ceil(world.stateT / 0.6));
+  ctx.fillStyle = 'rgba(8,12,26,0.45)';
+  ctx.fillRect(0, CY - 74, W, 148);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 96px system-ui, sans-serif';
+  ctx.fillText(String(n), CX, CY - 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.font = '19px system-ui, sans-serif';
+  ctx.fillText('KICK-OFF INCOMING', CX, CY + 52);
+}
+
+function drawPaused(ctx, world) {
+  ctx.fillStyle = 'rgba(5,8,18,0.7)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 54px system-ui, sans-serif';
+  ctx.fillText('PAUSED', CX, CY - 20);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.font = '19px system-ui, sans-serif';
+  ctx.fillText('Press P / ESC to resume   ·   M to mute', CX, CY + 30);
+}
+
 function drawTitle(ctx, world) {
-  ctx.fillStyle = 'rgba(5,8,18,0.72)';
+  // Dark overlay: the players are hidden behind it on the title screen,
+  // so no text ever overlaps them.
+  ctx.fillStyle = 'rgba(5,8,18,0.85)';
   ctx.fillRect(0, 0, W, H);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -741,9 +852,9 @@ function drawSelect(ctx, world) {
   ctx.fillText('DIFFICULTY', CX, 372);
   ctx.letterSpacing = '0px';
   const diffs = [
-    { key: 'amateur', sub: 'Relaxed AI' },
-    { key: 'pro', sub: 'Even match' },
-    { key: 'legend', sub: 'Clinical AI' },
+    { key: 'easy', sub: 'Relaxed AI' },
+    { key: 'normal', sub: 'Even match' },
+    { key: 'hard', sub: 'Clinical AI' },
   ];
   rects.diff.forEach((r, i) => {
     const selected = world.selDiff === i;
@@ -796,20 +907,26 @@ function drawFullTime(ctx, world) {
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 44px system-ui, sans-serif';
   ctx.fillText(`RED  ${world.score.red}  -  ${world.score.blue}  BLUE`, CX, 272);
-  const line = r === 'win'
+  let line = r === 'win'
     ? 'The floodlights belong to RED tonight.'
     : r === 'loss'
       ? 'BLUE take the derby under the lights.'
       : 'Nothing between the sides after 3 minutes.';
+  if (world.golden) {
+    line = r === 'draw'
+      ? 'Golden goal, and still nothing between them.'
+      : 'Golden goal settles the derby.';
+  }
   ctx.fillStyle = 'rgba(255,255,255,0.8)';
   ctx.font = '20px system-ui, sans-serif';
   ctx.fillText(line, CX, 306);
 
-  // Match stats panel.
+  // Match stats panel: shots, on target, possession, then the goal minutes
+  // and the MVP.
   const px = CX - 330;
-  const py = 330;
+  const py = 322;
   ctx.fillStyle = 'rgba(8,12,26,0.88)';
-  rr(ctx, px, py, 660, 182, 14);
+  rr(ctx, px, py, 660, 196, 14);
   ctx.fill();
   ctx.strokeStyle = 'rgba(255,255,255,0.18)';
   ctx.lineWidth = 1;
@@ -817,7 +934,7 @@ function drawFullTime(ctx, world) {
   ctx.fillStyle = '#ffd166';
   ctx.font = 'bold 16px system-ui, sans-serif';
   ctx.letterSpacing = '4px';
-  ctx.fillText('MATCH STATS', CX, py + 24);
+  ctx.fillText('MATCH STATS', CX, py + 22);
   ctx.letterSpacing = '0px';
   const rows = [
     { label: 'SHOTS', red: world.stats.shots.red, blue: world.stats.shots.blue },
@@ -825,7 +942,7 @@ function drawFullTime(ctx, world) {
     { label: 'POSSESSION', red: `${world.possessionPct('red')}%`, blue: `${world.possessionPct('blue')}%` },
   ];
   rows.forEach((row, i) => {
-    const y = py + 58 + i * 32;
+    const y = py + 52 + i * 28;
     ctx.fillStyle = '#ff6b6b';
     ctx.font = 'bold 21px system-ui, sans-serif';
     ctx.textAlign = 'left';
@@ -839,14 +956,22 @@ function drawFullTime(ctx, world) {
     ctx.textAlign = 'right';
     ctx.fillText(String(row.blue), px + 630, y);
   });
-  const top = world.topScorer();
+  // Goal minutes, in order: "1' RED #4 · 2' BLUE #5 · 3' RED #4".
+  const goalsText = world.goalLog.length > 0
+    ? world.goalLog.map((g) => `${g.minute === 'GG' ? 'GG' : `${g.minute}'`} ${TEAMS[g.team].name} #${g.num}`).join('  ·  ')
+    : 'no goals';
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`GOALS — ${goalsText}`, CX, py + 140);
+  // MVP: most goals, then most shots.
+  const mvp = world.mvp();
   ctx.fillStyle = '#ffd166';
   ctx.font = 'bold 17px system-ui, sans-serif';
-  ctx.textAlign = 'center';
   ctx.fillText(
-    top ? `TOP SCORER — ${TEAMS[top.team].full} #${top.num}  (${top.goals} goal${top.goals > 1 ? 's' : ''})`
-      : 'TOP SCORER — nobody scored',
-    CX, py + 158,
+    mvp ? `MVP — ${TEAMS[mvp.team].full} #${mvp.num}  (${mvp.goals} goal${mvp.goals === 1 ? '' : 's'}, ${mvp.shots} shot${mvp.shots === 1 ? '' : 's'})`
+      : 'MVP — no standout performance',
+    CX, py + 168,
   );
 
   // Play-again prompt — always visible, it is the closing shot.

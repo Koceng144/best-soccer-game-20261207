@@ -15,7 +15,10 @@ export const GOAL = { depth: 36, mouth: 150 };
 // A match lasts 3 minutes of play time (the clock only runs while playing).
 export const MATCH_SECONDS = 180;
 
-export const PLAYER_R = 14;
+// A tied match goes to 30 seconds of golden goal: the next goal wins.
+export const GOLDEN_GOAL_SECONDS = 30;
+
+export const PLAYER_R = 16;
 export const BALL_R = 8;
 
 // Movement speeds (px/s).
@@ -63,15 +66,16 @@ export const TEAMS = {
   },
 };
 
-// Difficulty: how fast the AI thinks and moves, how well it shoots, and
-// how sharply the keepers read a shot. AMATEUR is a gentle introduction,
-// PRO is the default, LEGEND is quick and clinical.
+// Difficulty: how fast the AI thinks and moves, how well it shoots, how
+// sharply the keepers read a shot, and how aggressively it presses and
+// tackles. EASY is a gentle introduction, NORMAL is the default, HARD is
+// quick, clinical and hungry for the ball.
 export const DIFFICULTY = {
-  amateur: { label: 'AMATEUR', aiSpeed: 0.85, aiErr: 1.45, keeperErr: 1.35 },
-  pro: { label: 'PRO', aiSpeed: 1.0, aiErr: 1.0, keeperErr: 1.0 },
-  legend: { label: 'LEGEND', aiSpeed: 1.12, aiErr: 0.72, keeperErr: 0.72 },
+  easy: { label: 'EASY', aiSpeed: 0.85, aiErr: 1.45, keeperErr: 1.35, aggression: 0.8 },
+  normal: { label: 'NORMAL', aiSpeed: 1.0, aiErr: 1.0, keeperErr: 1.0, aggression: 1.0 },
+  hard: { label: 'HARD', aiSpeed: 1.12, aiErr: 0.72, keeperErr: 0.72, aggression: 1.18 },
 };
-export const DIFFICULTY_KEYS = ['amateur', 'pro', 'legend'];
+export const DIFFICULTY_KEYS = ['easy', 'normal', 'hard'];
 
 // Advertising board copy, shown around the pitch in rotation.
 export const AD_BOARDS = [

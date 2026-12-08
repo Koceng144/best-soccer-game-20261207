@@ -4,6 +4,8 @@ export class AudioSys {
   constructor() {
     this.ctx = null;
     this.master = null;
+    this.muted = false;
+    this.ambGain = null;
   }
 
   // Call from the first user gesture (Enter / click to start).
@@ -17,11 +19,57 @@ export class AudioSys {
       if (!AC) return;
       this.ctx = new AC();
       this.master = this.ctx.createGain();
-      this.master.gain.value = 0.35;
+      this.master.gain.value = this.muted ? 0 : 0.35;
       this.master.connect(this.ctx.destination);
+      this._startAmbience();
     } catch {
       this.ctx = null;
     }
+  }
+
+  // Crowd ambience: a looped, low-passed noise bed that runs under the
+  // whole match. Its level is driven by the game (setAmbience): quiet at
+  // kick-off, swelling when the ball gets near a goal or after a goal.
+  _startAmbience() {
+    try {
+      const len = Math.floor(this.ctx.sampleRate * 2);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        // Brown-ish noise: integrate white noise so it rumbles, not hisses.
+        last = (last + (Math.random() * 2 - 1) * 0.02) * 0.985;
+        data[i] = last * 3.5;
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = 320;
+      const g = this.ctx.createGain();
+      g.gain.value = 0.0;
+      src.connect(f).connect(g).connect(this.master);
+      src.start();
+      this.ambGain = g;
+    } catch { /* ambience is decoration, never fatal */ }
+  }
+
+  // Target ambience level (0..~0.2). Smooths toward it so swells are gradual.
+  setAmbience(level) {
+    if (!this.ctx || !this.ambGain) return;
+    try {
+      this.ambGain.gain.setTargetAtTime(
+        Math.max(0, Math.min(0.2, level)), this.ctx.currentTime, 0.4);
+    } catch { /* ignore */ }
+  }
+
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) {
+      try { this.master.gain.value = this.muted ? 0 : 0.35; } catch { /* ignore */ }
+    }
+    return this.muted;
   }
 
   _tone(freq, dur, type, vol, when = 0, slideTo = null) {

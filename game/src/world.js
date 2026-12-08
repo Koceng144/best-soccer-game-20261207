@@ -1,7 +1,7 @@
 // Night Match — the match itself: players, ball physics, AI, the clock and
 // the state machine (title -> kickoff -> play -> goal -> ... -> full time).
 import {
-  PITCH, CX, CY, GOAL, MATCH_SECONDS, PLAYER_R, BALL_R,
+  PITCH, CX, CY, GOAL, MATCH_SECONDS, GOLDEN_GOAL_SECONDS, PLAYER_R, BALL_R,
   SPEED, BALL, TEAMS, FORMATION, DIFFICULTY, DIFFICULTY_KEYS,
 } from './config.js';
 
@@ -25,6 +25,8 @@ function makePlayer(teamKey, slot, i) {
     hasBall: false,
     tackleCd: 0,
     kickCd: 0,
+    slowT: 0, // brief slow after a failed tackle
+    stamina: 1, // 0..1: sprint drains it, it regenerates when not sprinting
     diveT: 0,
     diveX: 0, diveY: 0,
     diveTX: undefined, diveTY: undefined,
@@ -55,10 +57,19 @@ export class World {
     this.scorerNum = null; // shirt number of the last scorer
     this.lastEvent = null; // { kind: 'kickoff'|'goal', team, num, clock } for the HUD story line
     this.humanTeam = 'red'; // the side the human plays, picked on the select screen
-    this.difficulty = 'pro'; // 'amateur' | 'pro' | 'legend'
+    this.difficulty = 'normal'; // 'easy' | 'normal' | 'hard'
     this.selSide = 0; // select screen cursor: 0 = RED, 1 = BLUE
     this.selDiff = 1; // select screen cursor: index into DIFFICULTY_KEYS
     this.stats = this._freshStats();
+    this.goalLog = []; // { team, num, minute } for every goal, in order
+    this.golden = false; // golden-goal extra time is running (next goal wins)
+    this.paused = false; // P / ESC freezes the match
+    this.switchCd = 0; // auto-switch cooldown so control never flickers
+    this.lastSwitchT = -10; // game time of the last control switch
+    this.switchLog = []; // { t, id } per switch, for the no-flicker check
+    this.passTarget = null; // teammate the next pass would go to
+    this.trail = []; // ball positions of the last ~4s, for the goal replay
+    this.replayIdx = 0;
     this.particles = [];
     this.crowdExcite = 0;
     this.shotFlash = 0;
@@ -76,6 +87,7 @@ export class World {
       onTarget: { red: 0, blue: 0 },
       possTime: { red: 0, blue: 0 },
       scorers: { red: {}, blue: {} }, // shirt number -> goals
+      shotsByPlayer: {}, // player id -> shots taken
     };
   }
 
@@ -99,6 +111,24 @@ export class World {
     return best;
   }
 
+  // MVP: most goals, then most shots. A goal is worth three shots, so a
+  // scorer who also shoots a lot wins over a one-goal poacher. Returns null
+  // when nobody has done anything worth naming.
+  mvp() {
+    let best = null;
+    for (const team of ['red', 'blue']) {
+      for (const p of this.teamOf(team)) {
+        const goals = this.stats.scorers[team][p.num] || 0;
+        const shots = this.stats.shotsByPlayer[p.id] || 0;
+        const score = goals * 3 + shots;
+        if (score > 0 && (!best || score > best.score)) {
+          best = { team, num: p.num, goals, shots, score };
+        }
+      }
+    }
+    return best;
+  }
+
   possessionPct(team) {
     const total = this.stats.possTime.red + this.stats.possTime.blue;
     if (total <= 0) return 50;
@@ -106,7 +136,7 @@ export class World {
   }
 
   diff() {
-    return DIFFICULTY[this.difficulty] || DIFFICULTY.pro;
+    return DIFFICULTY[this.difficulty] || DIFFICULTY.normal;
   }
 
   // ---- setup -------------------------------------------------------------
@@ -181,6 +211,15 @@ export class World {
     this.scorerNum = null;
     this.lastEvent = null;
     this.stats = this._freshStats();
+    this.goalLog = [];
+    this.golden = false;
+    this.paused = false;
+    this.switchCd = 0;
+    this.lastSwitchT = -10;
+    this.switchLog = [];
+    this.passTarget = null;
+    this.trail = [];
+    this.replayIdx = 0;
     this.particles = [];
     this.crowdExcite = 0;
     this.placeFormation();
@@ -225,6 +264,8 @@ export class World {
     this.ball.lastTouch = kicker;
     kicker.hasBall = true;
     this.charge = 0;
+    this.trail = [];
+    this.replayIdx = 0;
     this.state = 'kickoff';
     this.stateT = 1.4;
     this.setControl();
@@ -245,19 +286,45 @@ export class World {
   }
 
   // The human controls the ball carrier when their team has the ball,
-  // otherwise the human team's outfield player nearest the ball. The
-  // keeper is never human.
+  // otherwise the human team's outfield player nearest the ball — or, when
+  // the ball is flying free, nearest where it is about to land. A switch
+  // to a different player waits out a short cooldown, so control never
+  // flickers between two equally near players. The carrier switch is
+  // fast (0.15s) but not instant: when your team wins the ball you are
+  // the carrier at once, unless the ring only just moved — rapid
+  // possession changes cannot make it jump every frame. The keeper is
+  // never human. switchLog records each switch (game time) for testing.
   setControl() {
-    let next = null;
     const carrier = this.ball.owner;
-    if (carrier && carrier.team === this.humanTeam) next = carrier;
-    else {
+    let next = null;
+    let minGap = 0.4; // loose-ball cooldown
+    if (carrier && carrier.team === this.humanTeam) {
+      next = carrier;
+      minGap = 0.15; // carrier switch: fast, but never faster than 0.15s
+    } else {
+      // Landing spot: where a free ball is heading in ~0.45s, clamped to
+      // the pitch; a slow or owned ball is just where it is.
+      let tx = this.ball.x;
+      let ty = this.ball.y;
+      if (!this.ball.owner
+        && (Math.abs(this.ball.vx) > 60 || Math.abs(this.ball.vy) > 60)) {
+        tx = clamp(this.ball.x + this.ball.vx * 0.45, PITCH.x, PITCH.x + PITCH.w);
+        ty = clamp(this.ball.y + this.ball.vy * 0.45, PITCH.y, PITCH.y + PITCH.h);
+      }
       let best = Infinity;
       for (const p of this.teamOf(this.humanTeam)) {
         if (p.role === 'GK') continue;
-        const d = dist(p.x, p.y, this.ball.x, this.ball.y);
+        const d = dist(p.x, p.y, tx, ty);
         if (d < best) { best = d; next = p; }
       }
+    }
+    const cur = this.controlled();
+    if (next && next !== cur) {
+      if (this.time - this.lastSwitchT < minGap) return cur;
+      this.lastSwitchT = this.time;
+      this.switchCd = minGap; // kept in sync for the debug hook
+      this.switchLog.push({ t: this.time, id: next.id });
+      if (this.switchLog.length > 100) this.switchLog.shift();
     }
     for (const p of this.players) p.controlled = p === next;
     return next;
@@ -286,6 +353,7 @@ export class World {
   shoot(from, charge) {
     const power = BALL.kickMin + (BALL.kickMax - BALL.kickMin) * charge;
     this.stats.shots[from.team] = (this.stats.shots[from.team] || 0) + 1;
+    this.stats.shotsByPlayer[from.id] = (this.stats.shotsByPlayer[from.id] || 0) + 1;
     // Aim at the goal mouth, never over it: the shot always travels toward
     // the goal, and the vertical aim key picks the corner — push up for the
     // top corner, down for the bottom one, nothing for the middle. A charged
@@ -301,9 +369,10 @@ export class World {
     this.shotFlash = 0.12;
   }
 
-  passBall(from) {
-    // Best teammate: ahead of the facing direction, not too far, not the GK
-    // unless nobody else is open.
+  // The teammate a pass from `from` would go to, or null. Best teammate:
+  // ahead of the facing direction, not too far, not the GK unless nobody
+  // else is open. Shared by passBall and the pass preview highlight.
+  _passTarget(from) {
     let best = null;
     let bestScore = -Infinity;
     const fx = from.fx || TEAMS[from.team].attack;
@@ -318,6 +387,11 @@ export class World {
       const score = align * 2 - d / 400;
       if (score > bestScore) { bestScore = score; best = mate; }
     }
+    return best;
+  }
+
+  passBall(from) {
+    const best = this._passTarget(from);
     if (!best) return false;
     const dx = best.x - from.x;
     const dy = best.y - from.y;
@@ -335,34 +409,50 @@ export class World {
     return true;
   }
 
+  // Tackle (Z): lunge at the ball carrier. It wins the ball when the
+  // carrier is close and in front of us — the ball is poked loose ahead.
+  // A tackle at nobody, or at a carrier behind us, fails: the tackler is
+  // briefly slowed (slowT) while the carrier keeps the ball. Either way
+  // the tackle has a short cooldown, so it cannot be spammed. Returns true
+  // when the ball was won.
   tackle(p) {
-    // Poke the ball loose from the carrier standing next to us.
-    const carrier = this.ball.owner;
-    if (!carrier || carrier.team === p.team) return false;
-    if (dist(p.x, p.y, carrier.x, carrier.y) > 34) return false;
     if (p.tackleCd > 0) return false;
-    const dx = this.ball.x - p.x;
-    const dy = this.ball.y - p.y;
-    const d = len(dx, dy) || 1;
-    const dir = (this.rng() - 0.5) * 1.2;
-    const cx = Math.cos(dir);
-    const sy = Math.sin(dir);
-    const vx = (dx / d) * cx - (dy / d) * sy;
-    const vy = (dx / d) * sy + (dy / d) * cx;
-    this.ball.owner = null;
-    carrier.hasBall = false;
-    this.ball.vx = vx * 280;
-    this.ball.vy = vy * 280;
-    this.ball.lastTouch = p;
-    this.ball.receiver = null;
-    this.ball.noPick = 0.25;
     p.tackleCd = 0.9;
-    carrier.kickCd = 0.4;
-    // A little lunge into the challenge.
-    p.vx += (dx / d) * 160;
-    p.vy += (dy / d) * 160;
+    const carrier = this.ball.owner;
+    let won = false;
+    if (carrier && carrier.team !== p.team) {
+      const dx = carrier.x - p.x;
+      const dy = carrier.y - p.y;
+      const d = len(dx, dy);
+      // In front: the carrier sits inside our facing cone.
+      const facing = d > 0.01 ? (p.fx * dx + p.fy * dy) / d : 1;
+      if (d < 44 && facing > 0.2) {
+        // Poke the ball loose, forward-ish, with a little spread.
+        const dir = (this.rng() - 0.5) * 1.0;
+        const cx = Math.cos(dir);
+        const sy = Math.sin(dir);
+        const bx = this.ball.x - p.x;
+        const by = this.ball.y - p.y;
+        const bd = len(bx, by) || 1;
+        const vx = (bx / bd) * cx - (by / bd) * sy;
+        const vy = (bx / bd) * sy + (by / bd) * cx;
+        this.ball.owner = null;
+        carrier.hasBall = false;
+        this.ball.vx = vx * 280;
+        this.ball.vy = vy * 280;
+        this.ball.lastTouch = p;
+        this.ball.receiver = null;
+        this.ball.noPick = 0.25;
+        carrier.kickCd = 0.4;
+        won = true;
+      }
+    }
+    // Lunge into the challenge either way, in the facing direction.
+    p.vx += p.fx * 160;
+    p.vy += p.fy * 160;
+    if (!won) p.slowT = 0.6; // failed tackle: briefly slowed
     this.audio.tick();
-    return true;
+    return won;
   }
 
   // ---- goals -------------------------------------------------------------
@@ -376,6 +466,13 @@ export class World {
       const sc = this.stats.scorers[teamKey];
       sc[shooter.num] = (sc[shooter.num] || 0) + 1;
     }
+    // Log the goal with its minute, for the full-time stats panel.
+    // A normal goal lands in minute 1-3 of the 3-minute match; a golden
+    // goal is logged as 'GG'.
+    const minute = this.golden
+      ? 'GG'
+      : Math.min(3, Math.floor((MATCH_SECONDS - this.clock) / 60) + 1);
+    this.goalLog.push({ team: teamKey, num: this.scorerNum, minute });
     // A goal is on target by definition.
     this._countOnTarget(teamKey);
     // A goal without a registered shot (a pass rolling in, an own goal, or
@@ -407,6 +504,16 @@ export class World {
   }
 
   endMatch() {
+    // A tie at full time goes to 30 seconds of golden goal instead of
+    // ending: the next goal wins, and a goalless 30 seconds is a draw.
+    if (!this.golden && this.score.red === this.score.blue) {
+      this.golden = true;
+      this.clock = GOLDEN_GOAL_SECONDS;
+      this.state = 'play';
+      this.lastEvent = { kind: 'golden', team: this.humanTeam, num: null, clock: GOLDEN_GOAL_SECONDS };
+      this.audio.whistle('kickoff');
+      return;
+    }
     this.state = 'fulltime';
     this.stateT = 0;
     this.charge = 0;
@@ -469,10 +576,22 @@ export class World {
   // ---- per-frame update --------------------------------------------------
 
   update(dt, input) {
+    // Mute (M) and pause (P / ESC) work in every state.
+    if (input.pressed('KeyM')) this.audio.toggleMute();
+    if (input.pressed('KeyP') || input.pressed('Escape')) {
+      if (['play', 'kickoff', 'goal', 'replay', 'countdown'].includes(this.state)) {
+        this.paused = !this.paused;
+        if (this.paused) this.audio.setAmbience(0);
+      }
+    }
+    if (this.paused) return; // the match is frozen: no clock, no motion
+
     this.time += dt;
     this.crowdExcite = Math.max(0, this.crowdExcite - dt * 0.4);
     this.shotFlash = Math.max(0, this.shotFlash - dt);
+    this.switchCd = Math.max(0, this.switchCd - dt);
     this._updateParticles(dt);
+    this._updateAmbience();
 
     if (this.state === 'title') {
       this._idleSway(dt);
@@ -500,6 +619,38 @@ export class World {
       this._updateBallFree(dt, true);
       this.stateT -= dt;
       if (this.stateT <= 0) {
+        if (this.golden) {
+          // A golden goal ends the match at once — no replay, no countdown.
+          this.endMatch();
+        } else if (this.trail.length >= 10) {
+          // Replay the attack that led to the goal, then the countdown.
+          this.state = 'replay';
+          this.stateT = 2.0;
+          this.replayIdx = 0;
+        } else {
+          this.state = 'countdown';
+          this.stateT = 1.8;
+        }
+      }
+      return;
+    }
+    if (this.state === 'replay') {
+      // Play back the ball's trail from the ~4s before the goal, at half
+      // speed: the attack again, then the countdown to kick-off.
+      this.stateT -= dt;
+      const prog = clamp(1 - this.stateT / 2.0, 0, 1);
+      this.replayIdx = Math.min(this.trail.length - 1, Math.floor(prog * this.trail.length));
+      const pos = this.trail[this.replayIdx];
+      if (pos) { this.ball.x = pos.x; this.ball.y = pos.y; }
+      if (this.stateT <= 0) {
+        this.state = 'countdown';
+        this.stateT = 1.8;
+      }
+      return;
+    }
+    if (this.state === 'countdown') {
+      this.stateT -= dt;
+      if (this.stateT <= 0) {
         // The team that conceded kicks off.
         this.resetKickoff(this.scorer === 'red' ? 'blue' : 'red');
       }
@@ -513,6 +664,22 @@ export class World {
       return;
     }
     this._updatePlay(dt, input);
+  }
+
+  // Crowd ambience level: quiet at kick-off, swelling when the ball gets
+  // near either goal or after a goal. Called every frame; the audio side
+  // smooths toward the target so swells are gradual.
+  _updateAmbience() {
+    if (!this.audio.ctx) return;
+    let level = 0.03;
+    if (this.state === 'goal' || this.state === 'replay') level = 0.14;
+    else if (this.state === 'play') {
+      const nearGoal = Math.min(
+        Math.abs(this.ball.x - PITCH.x), Math.abs(this.ball.x - (PITCH.x + PITCH.w)));
+      if (nearGoal < 320) level = 0.10;
+      level += this.crowdExcite * 0.08;
+    }
+    this.audio.setAmbience(level);
   }
 
   _idleSway(dt) {
@@ -547,7 +714,12 @@ export class World {
       this._aimX = mv.x; this._aimY = mv.y;
       this._lastMove = mv;
       const charging = ctrl.hasBall && input.held('Space');
-      const sprint = input.sprinting();
+      // Sprint only while there is stamina and the player is moving:
+      // it drains ~3.5s of sprint and regenerates in ~2.2s at rest.
+      const wantSprint = input.sprinting() && (mv.x !== 0 || mv.y !== 0);
+      const sprint = wantSprint && ctrl.stamina > 0.02;
+      if (sprint) ctrl.stamina = Math.max(0, ctrl.stamina - dt / 3.5);
+      else ctrl.stamina = Math.min(1, ctrl.stamina + dt / 2.2);
       const speed = ctrl.hasBall
         ? (sprint ? SPEED.dribble * 1.25 : SPEED.dribble)
         : (sprint ? SPEED.sprint : SPEED.outfield);
@@ -564,8 +736,8 @@ export class World {
         const d = len(mv.x, mv.y);
         ctrl.fx = mv.x / d; ctrl.fy = mv.y / d;
       }
-      // Space: charge a shot with the ball, tackle without it.
-      if (input.pressed('Space') && !ctrl.hasBall) this.tackle(ctrl);
+      // Z: tackle (only without the ball). Space charges a shot with it.
+      if (input.pressed('KeyZ') && !ctrl.hasBall) this.tackle(ctrl);
       if (ctrl.hasBall && input.held('Space')) {
         this.charge = clamp(this.charge + dt / BALL.chargeTime, 0, 1);
       } else if (ctrl.hasBall && input.released('Space') && this.charge > 0) {
@@ -575,6 +747,10 @@ export class World {
         this.charge = 0;
       }
       if (input.pressed('KeyX') && ctrl.hasBall) this.passBall(ctrl);
+      // The pass preview: the teammate X would find, highlighted live.
+      this.passTarget = ctrl.hasBall ? this._passTarget(ctrl) : null;
+    } else {
+      this.passTarget = null;
     }
 
     // --- AI for everyone else (and the carrier when it is AI) ---
@@ -588,6 +764,7 @@ export class World {
       p.tackleCd = Math.max(0, p.tackleCd - dt);
       p.kickCd = Math.max(0, p.kickCd - dt);
       p.decideT = Math.max(0, p.decideT - dt);
+      p.slowT = Math.max(0, p.slowT - dt);
       if (p.diveT > 0) {
         p.diveT -= dt;
         p.vx = p.diveX;
@@ -599,8 +776,10 @@ export class World {
           p.vy = 0;
         }
       }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
+      // A failed tackle leaves the player briefly slowed.
+      const slowMul = p.slowT > 0 ? 0.55 : 1;
+      p.x += p.vx * dt * slowMul;
+      p.y += p.vy * dt * slowMul;
       // Keep players inside the pitch (keepers may step into their goal).
       const margin = p.role === 'GK' ? GOAL.depth + 4 : 6;
       p.x = clamp(p.x, PITCH.x - margin, PITCH.x + PITCH.w + margin);
@@ -632,6 +811,10 @@ export class World {
     } else {
       this._updateBallFree(dt, false);
     }
+
+    // Record the ball's trail for the goal replay (last ~4s at 60fps).
+    this.trail.push({ x: this.ball.x, y: this.ball.y });
+    if (this.trail.length > 240) this.trail.shift();
 
     // Control follows the ball.
     this.setControl();
@@ -818,11 +1001,13 @@ export class World {
     }
 
     // The opponent has it: nearest presses, the rest get goal-side.
+    // Difficulty sets the aggression: a harder AI presses faster and
+    // tackles from further out.
     const mine = this.teamOf(p.team).filter((q) => q.role !== 'GK');
     const nearest = mine.sort((a, c) => dist(a.x, a.y, carrier.x, carrier.y) - dist(c.x, c.y, carrier.x, carrier.y))[0];
     if (nearest === p) {
-      this._moveToward(p, carrier.x, carrier.y, dt, SPEED.sprint * 0.96);
-      if (dist(p.x, p.y, carrier.x, carrier.y) < 30) this.tackle(p);
+      this._moveToward(p, carrier.x, carrier.y, dt, SPEED.sprint * 0.96 * this.diff().aggression);
+      if (dist(p.x, p.y, carrier.x, carrier.y) < 30 * this.diff().aggression) this.tackle(p);
     } else {
       const gx = ownX;
       const tx = carrier.x + (gx - carrier.x) * 0.25;
@@ -893,6 +1078,7 @@ export class World {
     const ty = clamp(CY + err, CY - GOAL.mouth / 2 + 8, CY + GOAL.mouth / 2 - 8);
     const power = clamp(560 + (300 - d) * 0.5, 480, 720);
     this.stats.shots[p.team] = (this.stats.shots[p.team] || 0) + 1;
+    this.stats.shotsByPlayer[p.id] = (this.stats.shotsByPlayer[p.id] || 0) + 1;
     this.kickBall(p, goalX - p.x, ty - p.y, power);
   }
 
@@ -959,12 +1145,22 @@ export class World {
       this.score = { red: 3, blue: 2 };
       this.clock = 0;
       // A finished match's stats, so the screenshot shows real numbers.
+      // shotsByPlayer is keyed by player id (team + 0-based slot), the
+      // same key shoot() and _aiShoot() write: #4 is slot 3, #2 slot 1.
       this.stats = {
         shots: { red: 9, blue: 7 },
         onTarget: { red: 5, blue: 4 },
         possTime: { red: 96, blue: 84 },
         scorers: { red: { 4: 2, 2: 1 }, blue: { 5: 1, 3: 1 } },
+        shotsByPlayer: { 'red-3': 3, 'red-1': 2, 'red-4': 1, 'blue-4': 2, 'blue-2': 1 },
       };
+      this.goalLog = [
+        { team: 'red', num: 4, minute: 1 },
+        { team: 'blue', num: 5, minute: 1 },
+        { team: 'red', num: 2, minute: 2 },
+        { team: 'red', num: 4, minute: 3 },
+        { team: 'blue', num: 3, minute: 3 },
+      ];
     }
     // 'start' (or anything else) leaves the title screen as resetMatch set it.
   }

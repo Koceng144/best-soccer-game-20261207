@@ -3,7 +3,8 @@
 const GAME_KEYS = new Set([
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
   'KeyW', 'KeyA', 'KeyS', 'KeyD',
-  'Space', 'KeyX', 'ShiftLeft', 'ShiftRight', 'Enter',
+  'Space', 'KeyX', 'KeyZ', 'ShiftLeft', 'ShiftRight', 'Enter',
+  'KeyM', 'KeyP', 'Escape',
 ]);
 
 export class Input {
