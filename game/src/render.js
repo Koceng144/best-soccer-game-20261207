@@ -61,10 +61,11 @@ export function render(ctx, world) {
 }
 
 // Floodlight beams from the four corner towers toward the pitch centre.
-// Two passes per tower: a wide soft wash plus a narrow bright core, so each
-// shaft reads as a floodlight beam rather than a faint haze. The gradient
-// fades to nothing past the centre, so the beams pool near the corners and
-// the middle of the pitch stays dark — night under lights.
+// Two passes per tower: a wide soft wash plus a narrow core. Kept deliberately
+// subtle — a real stadium at night, not a carnival: the shafts are faintly
+// visible, never glaring, and never wash out the players, ball, or lines.
+// The gradient fades to nothing past the centre, so the beams pool near the
+// corners and the middle of the pitch stays dark — night under lights.
 function drawBeams(ctx, peak) {
   for (const [lx, ly] of [[64, 34], [W - 64, 34], [64, H - 34], [W - 64, H - 34]]) {
     const dx = CX - lx;
@@ -76,9 +77,9 @@ function drawBeams(ctx, peak) {
     const py = ux;
     const fx = lx + ux * (d + 180);
     const fy = ly + uy * (d + 180);
-    for (const [spread, mult] of [[150, 1], [62, 1.6]]) {
+    for (const [spread, mult] of [[150, 1], [62, 1.3]]) {
       const g = ctx.createLinearGradient(lx, ly, fx, fy);
-      g.addColorStop(0, `rgba(255,244,200,${Math.min(peak * mult, 0.55)})`);
+      g.addColorStop(0, `rgba(255,244,200,${Math.min(peak * mult, 0.25)})`);
       g.addColorStop(1, 'rgba(255,244,200,0)');
       ctx.fillStyle = g;
       ctx.beginPath();
@@ -102,12 +103,12 @@ function drawStadium(ctx, world, t) {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, W, H);
 
-  // Floodlight glow from the four corners — bright pools where the beams
+  // Floodlight glow from the four corners — soft pools where the beams
   // land, so the corners read as lit and the middle stays dark.
   for (const [lx, ly] of [[64, 34], [W - 64, 34], [64, H - 34], [W - 64, H - 34]]) {
     const g = ctx.createRadialGradient(lx, ly, 4, lx, ly, 340);
-    g.addColorStop(0, 'rgba(255,244,200,0.30)');
-    g.addColorStop(0.4, 'rgba(255,244,200,0.10)');
+    g.addColorStop(0, 'rgba(255,244,200,0.20)');
+    g.addColorStop(0.4, 'rgba(255,244,200,0.07)');
     g.addColorStop(1, 'rgba(255,244,200,0)');
     ctx.fillStyle = g;
     ctx.fillRect(lx - 340, ly - 340, 680, 680);
@@ -223,8 +224,8 @@ function drawStadium(ctx, world, t) {
   }
   ctx.globalAlpha = 1;
 
-  // Floodlight beams washing over the stands — strong and visible.
-  drawBeams(ctx, 0.20);
+  // Floodlight beams washing over the stands — soft and subtle.
+  drawBeams(ctx, 0.10);
 
   // Floodlight towers at the corners (pole + lamp head).
   for (const [lx, ly] of [[64, 34], [W - 64, 34], [64, H - 34], [W - 64, H - 34]]) {
@@ -238,9 +239,9 @@ function drawStadium(ctx, world, t) {
     ctx.beginPath();
     ctx.arc(lx, ly, 7, 0, TAU);
     ctx.fill();
-    ctx.fillStyle = 'rgba(255,233,168,0.55)';
+    ctx.fillStyle = 'rgba(255,233,168,0.35)';
     ctx.beginPath();
-    ctx.arc(lx, ly, 16, 0, TAU);
+    ctx.arc(lx, ly, 13, 0, TAU);
     ctx.fill();
   }
 }
@@ -311,9 +312,9 @@ function drawPitch(ctx, world, t) {
     ctx.arc(x0, cyBot, 18, left ? -Math.PI / 2 : Math.PI, left ? 0 : -Math.PI / 2);
     ctx.stroke();
   }
-  // Floodlight beams over the grass itself — strong shafts from the
-  // corners, fading before the centre, so the light pools read clearly.
-  drawBeams(ctx, 0.13);
+  // Floodlight beams over the grass itself — faint shafts from the
+  // corners, fading before the centre, so the light pools read softly.
+  drawBeams(ctx, 0.06);
 }
 
 function drawGoals(ctx) {
