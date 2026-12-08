@@ -43,8 +43,8 @@ export const BALL = {
 export const TEAMS = {
   red: {
     key: 'red',
-    name: 'MERAH',
-    full: 'MERAH FC',
+    name: 'RED',
+    full: 'RED FC',
     color: '#e5484d',
     dark: '#9c2b2f',
     trim: '#ffd166',
@@ -53,8 +53,8 @@ export const TEAMS = {
   },
   blue: {
     key: 'blue',
-    name: 'BIRU',
-    full: 'BIRU FC',
+    name: 'BLUE',
+    full: 'BLUE FC',
     color: '#3e7bfa',
     dark: '#22479e',
     trim: '#7dd3fc',

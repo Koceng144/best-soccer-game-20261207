@@ -6,7 +6,7 @@
 
 **Night Match** — a 5-a-side soccer game under the floodlights, built for
 make.fun's [Make the best soccer game](https://make.fun/bounty/best-soccer-game-20261207-1600)
-bounty. MERAH FC vs BIRU FC, 3 minutes on the clock, most goals wins.
+bounty. RED FC vs BLUE FC, 3 minutes on the clock, most goals wins.
 
 ## Play
 

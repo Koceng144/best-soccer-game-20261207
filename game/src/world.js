@@ -197,8 +197,8 @@ export class World {
     return TEAMS[teamKey].attack === 1 ? PITCH.x : PITCH.x + PITCH.w;
   }
 
-  // The human controls the ball carrier when MERAH has the ball, otherwise
-  // the MERAH outfield player nearest the ball. The keeper is never human.
+  // The human controls the ball carrier when RED has the ball, otherwise
+  // the RED outfield player nearest the ball. The keeper is never human.
   setControl() {
     let next = null;
     const carrier = this.ball.owner;
@@ -323,7 +323,7 @@ export class World {
     const shooter = this.ball.lastTouch;
     this.scorerNum = shooter ? shooter.num : null;
     this.lastEvent = { kind: 'goal', team: teamKey, num: this.scorerNum, clock: this.clock };
-    this.goalMsg = teamKey === 'red' ? 'GOAL! MERAH!' : 'GOAL! BIRU!';
+    this.goalMsg = teamKey === 'red' ? 'GOAL! RED!' : 'GOAL! BLUE!';
     this.state = 'goal';
     this.stateT = 2.6;
     this.crowdExcite = 1;
@@ -782,7 +782,7 @@ export class World {
       this.score = { red: 1, blue: 0 };
       this.clock = 107;
       this.lastEvent = { kind: 'goal', team: 'red', num: 5, clock: 145 };
-      // A live attack: MERAH's forward dribbling at the BIRU box.
+      // A live attack: RED's forward dribbling at the BLUE box.
       const fwd = this.players.find((p) => p.team === 'red' && p.role === 'FWD' && p.num === 5);
       fwd.x = 880; fwd.y = 330; fwd.fx = 1; fwd.fy = 0;
       this.ball.owner = fwd; fwd.hasBall = true;
@@ -799,7 +799,7 @@ export class World {
       this.scorer = 'red';
       this.scorerNum = 4;
       this.lastEvent = { kind: 'goal', team: 'red', num: 4, clock: 64 };
-      this.goalMsg = 'GOAL! MERAH!';
+      this.goalMsg = 'GOAL! RED!';
       this.crowdExcite = 1;
       this.ball.owner = null;
       this.ball.x = PITCH.x + PITCH.w + GOAL.depth - 12;

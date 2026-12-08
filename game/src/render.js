@@ -34,7 +34,7 @@ function fmtClock(seconds) {
 
 function eventText(ev) {
   if (!ev) return null;
-  if (ev.kind === 'kickoff') return 'KICK-OFF  —  MERAH FC';
+  if (ev.kind === 'kickoff') return 'KICK-OFF  —  RED FC';
   const team = TEAMS[ev.team];
   const num = ev.num ? ` #${ev.num}` : '';
   return `GOAL!  ${team.full}${num}  —  ${fmtClock(ev.clock)}`;
@@ -50,7 +50,7 @@ export function render(ctx, world) {
   drawParticles(ctx, world);
   drawHud(ctx, world);
   if (world.state === 'title') drawTitle(ctx, world);
-  else if (world.state === 'kickoff') drawBanner(ctx, 'KICK-OFF', 'MERAH FC  vs  BIRU FC');
+  else if (world.state === 'kickoff') drawBanner(ctx, 'KICK-OFF', 'RED FC  vs  BLUE FC');
   else if (world.state === 'goal') drawGoalBanner(ctx, world);
   else if (world.state === 'fulltime') drawFullTime(ctx, world);
   if (world.shotFlash > 0) {
@@ -464,13 +464,13 @@ function drawHud(ctx, world) {
   ctx.fillStyle = '#ff6b6b';
   ctx.font = 'bold 26px system-ui, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText('MERAH', bx + 50, 31);
+  ctx.fillText('RED', bx + 50, 31);
   ctx.fillStyle = '#3e7bfa';
   rr(ctx, bx + bw - 42, 22, 16, 16, 4);
   ctx.fill();
   ctx.fillStyle = '#6ea8ff';
   ctx.textAlign = 'right';
-  ctx.fillText('BIRU', bx + bw - 50, 31);
+  ctx.fillText('BLUE', bx + bw - 50, 31);
   // Score, big in the middle.
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 34px system-ui, sans-serif';
@@ -546,7 +546,7 @@ function drawGoalBanner(ctx, world) {
   ctx.fillText(`${TEAMS[world.scorer].full}${num}`, 0, 20);
   ctx.fillStyle = 'rgba(255,255,255,0.85)';
   ctx.font = '22px system-ui, sans-serif';
-  ctx.fillText(`MERAH  ${world.score.red} - ${world.score.blue}  BIRU`, 0, 56);
+  ctx.fillText(`RED  ${world.score.red} - ${world.score.blue}  BLUE`, 0, 56);
   ctx.restore();
 }
 
@@ -584,11 +584,11 @@ function drawTitle(ctx, world) {
   ctx.fill();
   ctx.font = 'bold 30px system-ui, sans-serif';
   ctx.fillStyle = '#ff6b6b';
-  ctx.fillText('MERAH FC', CX - 170, 368);
+  ctx.fillText('RED FC', CX - 170, 368);
   ctx.fillStyle = '#ffffff';
   ctx.fillText('vs', CX, 368);
   ctx.fillStyle = '#6ea8ff';
-  ctx.fillText('BIRU FC', CX + 170, 368);
+  ctx.fillText('BLUE FC', CX + 170, 368);
   // Controls.
   ctx.fillStyle = 'rgba(255,255,255,0.8)';
   ctx.font = '18px system-ui, sans-serif';
@@ -613,7 +613,7 @@ function drawFullTime(ctx, world) {
   ctx.fillStyle = 'rgba(5,8,18,0.78)';
   ctx.fillRect(0, 0, W, H);
   const r = world.result();
-  const title = r === 'win' ? 'MERAH WIN!' : r === 'loss' ? 'BIRU WIN!' : 'DRAW!';
+  const title = r === 'win' ? 'RED WIN!' : r === 'loss' ? 'BLUE WIN!' : 'DRAW!';
   const color = r === 'win' ? '#ff6b6b' : r === 'loss' ? '#6ea8ff' : '#ffd166';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -629,11 +629,11 @@ function drawFullTime(ctx, world) {
   ctx.fillRect(CX - 130, 312, 260, 2);
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 44px system-ui, sans-serif';
-  ctx.fillText(`MERAH  ${world.score.red}  -  ${world.score.blue}  BIRU`, CX, 348);
+  ctx.fillText(`RED  ${world.score.red}  -  ${world.score.blue}  BLUE`, CX, 348);
   const line = r === 'win'
-    ? 'The floodlights belong to MERAH tonight.'
+    ? 'The floodlights belong to RED tonight.'
     : r === 'loss'
-      ? 'BIRU take the derby under the lights.'
+      ? 'BLUE take the derby under the lights.'
       : 'Nothing between the sides after 3 minutes.';
   ctx.fillStyle = 'rgba(255,255,255,0.8)';
   ctx.font = '20px system-ui, sans-serif';
