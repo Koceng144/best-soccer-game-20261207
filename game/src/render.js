@@ -780,7 +780,7 @@ function drawTitle(ctx, world) {
   // Controls.
   ctx.fillStyle = 'rgba(255,255,255,0.8)';
   ctx.font = '18px system-ui, sans-serif';
-  ctx.fillText('WASD / ARROWS — move     SPACE (hold) — shoot     X — pass     SHIFT — sprint', CX, 448);
+  ctx.fillText('WASD / ARROWS — move  ·  SPACE (hold) — shoot  ·  X — pass  ·  Z — tackle  ·  SHIFT — sprint  ·  M — mute  ·  P — pause', CX, 448);
   ctx.fillText('Aftertouch: steer your shot in flight with the move keys. The keeper dives — aim for the corners.', CX, 480);
   // Start prompt in a gold-rimmed pill — always visible, it is the cover.
   // The pill is 520 wide: the "pick your side" prompt is longer than the
