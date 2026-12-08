@@ -1,0 +1,797 @@
+// Night Match — the match itself: players, ball physics, AI, the clock and
+// the state machine (title -> kickoff -> play -> goal -> ... -> full time).
+import {
+  PITCH, CX, CY, GOAL, MATCH_SECONDS, PLAYER_R, BALL_R,
+  SPEED, BALL, TEAMS, FORMATION,
+} from './config.js';
+
+const TAU = Math.PI * 2;
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const len = (x, y) => Math.hypot(x, y);
+
+function makePlayer(teamKey, slot, i) {
+  const f = FORMATION[i];
+  return {
+    id: `${teamKey}-${i}`,
+    team: teamKey,
+    role: f.role,
+    num: i + 1,
+    x: 0, y: 0, vx: 0, vy: 0,
+    fx: 0, fy: 0, // facing (unit vector)
+    homeX: 0, homeY: 0,
+    speed: f.role === 'GK' ? SPEED.gk : SPEED.outfield,
+    controlled: false,
+    hasBall: false,
+    tackleCd: 0,
+    kickCd: 0,
+    diveT: 0,
+    diveX: 0, diveY: 0,
+    diveTX: undefined, diveTY: undefined,
+    decideT: 0,
+    wobble: Math.random() * TAU,
+  };
+}
+
+export class World {
+  constructor(rng, audio) {
+    this.rng = rng;
+    this.audio = audio;
+    this.time = 0;
+    this.players = [];
+    for (const key of ['red', 'blue']) {
+      for (let i = 0; i < 5; i++) this.players.push(makePlayer(key, i, i));
+    }
+    this.ball = {
+      x: CX, y: CY, vx: 0, vy: 0,
+      owner: null, receiver: null, lastTouch: null, noPick: 0,
+    };
+    this.score = { red: 0, blue: 0 };
+    this.clock = MATCH_SECONDS;
+    this.state = 'title';
+    this.stateT = 0;
+    this.charge = 0;
+    this.scorer = null; // team key that scored last
+    this.particles = [];
+    this.crowdExcite = 0;
+    this.shotFlash = 0;
+    this.goalMsg = '';
+    this.crowd = this._makeCrowd();
+    this.resetMatch();
+  }
+
+  // ---- setup -------------------------------------------------------------
+
+  _makeCrowd() {
+    // Deterministic crowd dots in the stands band around the pitch.
+    const dots = [];
+    const band = 46;
+    const cols = ['#f5d76e', '#e8e8e8', '#ff8a80', '#80d8ff', '#a5d6a7', '#ce93d8', '#fff176'];
+    for (let x = PITCH.x - band; x < PITCH.x + PITCH.w + band; x += 13) {
+      for (const y of [PITCH.y - band + 8, PITCH.y - band + 24, PITCH.y + PITCH.h + band - 24, PITCH.y + PITCH.h + band - 8]) {
+        if (this.rng() < 0.82) dots.push({ x: x + this.rng() * 8, y: y + this.rng() * 6, c: cols[(this.rng() * cols.length) | 0], ph: this.rng() * TAU });
+      }
+    }
+    for (let y = PITCH.y; y < PITCH.y + PITCH.h; y += 13) {
+      for (const x of [PITCH.x - band + 8, PITCH.x - band + 24, PITCH.x + PITCH.w + band - 24, PITCH.x + PITCH.w + band - 8]) {
+        if (this.rng() < 0.82) dots.push({ x: x + this.rng() * 8, y: y + this.rng() * 6, c: cols[(this.rng() * cols.length) | 0], ph: this.rng() * TAU });
+      }
+    }
+    return dots;
+  }
+
+  formationPos(teamKey, i) {
+    const f = FORMATION[i];
+    const t = TEAMS[teamKey];
+    const fx = t.attack === 1 ? f.fx : 1 - f.fx;
+    return { x: PITCH.x + fx * PITCH.w, y: PITCH.y + f.fy * PITCH.h };
+  }
+
+  placeFormation() {
+    for (const p of this.players) {
+      const pos = this.formationPos(p.team, p.num - 1);
+      p.x = pos.x; p.y = pos.y;
+      p.homeX = pos.x; p.homeY = pos.y;
+      p.vx = 0; p.vy = 0;
+      p.fx = TEAMS[p.team].attack; p.fy = 0;
+      p.hasBall = false;
+      p.controlled = false;
+      p.tackleCd = 0; p.kickCd = 0; p.diveT = 0;
+    }
+  }
+
+  resetMatch() {
+    this.score = { red: 0, blue: 0 };
+    this.clock = MATCH_SECONDS;
+    this.charge = 0;
+    this.scorer = null;
+    this.particles = [];
+    this.crowdExcite = 0;
+    this.placeFormation();
+    this.ball.x = CX; this.ball.y = CY;
+    this.ball.vx = 0; this.ball.vy = 0;
+    this.ball.owner = null; this.ball.receiver = null; this.ball.lastTouch = null;
+    this.state = 'title';
+    this.stateT = 0;
+  }
+
+  startMatch() {
+    this.audio.ensure();
+    this.resetMatch();
+    this.resetKickoff('red');
+    this.audio.whistle('kickoff');
+  }
+
+  resetKickoff(kickoffTeam) {
+    this.placeFormation();
+    // The kick-off team's nearest forward takes the ball at the centre spot.
+    const kicker = this.players
+      .filter((p) => p.team === kickoffTeam && p.role === 'FWD')
+      .sort((a, b) => dist(a.x, a.y, CX, CY) - dist(b.x, b.y, CX, CY))[0];
+    kicker.x = CX - 24 * TEAMS[kickoffTeam].attack;
+    kicker.y = CY;
+    kicker.fx = TEAMS[kickoffTeam].attack; kicker.fy = 0;
+    // Keep the other team outside the centre circle.
+    for (const p of this.players) {
+      if (p === kicker) continue;
+      const d = dist(p.x, p.y, CX, CY);
+      if (d < 112) {
+        const s = 112 / Math.max(d, 1);
+        p.x = CX + (p.x - CX) * s;
+        p.y = CY + (p.y - CY) * s;
+      }
+    }
+    this.ball.x = CX; this.ball.y = CY;
+    this.ball.vx = 0; this.ball.vy = 0;
+    this.ball.owner = kicker;
+    this.ball.receiver = null;
+    this.ball.lastTouch = kicker;
+    kicker.hasBall = true;
+    this.charge = 0;
+    this.state = 'kickoff';
+    this.stateT = 1.4;
+    this.setControl();
+  }
+
+  // ---- control -----------------------------------------------------------
+
+  teamOf(key) {
+    return this.players.filter((p) => p.team === key);
+  }
+
+  opponentGoalX(teamKey) {
+    return TEAMS[teamKey].attack === 1 ? PITCH.x + PITCH.w : PITCH.x;
+  }
+
+  ownGoalX(teamKey) {
+    return TEAMS[teamKey].attack === 1 ? PITCH.x : PITCH.x + PITCH.w;
+  }
+
+  // The human controls the ball carrier when MERAH has the ball, otherwise
+  // the MERAH outfield player nearest the ball. The keeper is never human.
+  setControl() {
+    let next = null;
+    const carrier = this.ball.owner;
+    if (carrier && carrier.team === 'red') next = carrier;
+    else {
+      let best = Infinity;
+      for (const p of this.teamOf('red')) {
+        if (p.role === 'GK') continue;
+        const d = dist(p.x, p.y, this.ball.x, this.ball.y);
+        if (d < best) { best = d; next = p; }
+      }
+    }
+    for (const p of this.players) p.controlled = p === next;
+    return next;
+  }
+
+  controlled() {
+    return this.players.find((p) => p.controlled) || null;
+  }
+
+  // ---- actions -----------------------------------------------------------
+
+  kickBall(from, dirX, dirY, power) {
+    const d = len(dirX, dirY) || 1;
+    this.ball.owner = null;
+    from.hasBall = false;
+    this.ball.vx = (dirX / d) * power;
+    this.ball.vy = (dirY / d) * power;
+    this.ball.lastTouch = from;
+    this.ball.receiver = null;
+    this.ball.noPick = 0.3;
+    from.kickCd = 0.35;
+    this.audio.thump(clamp((power - BALL.kickMin) / (BALL.kickMax - BALL.kickMin), 0, 1));
+  }
+
+  shoot(from, charge) {
+    const power = BALL.kickMin + (BALL.kickMax - BALL.kickMin) * charge;
+    // Aim at the goal mouth, never over it: the shot always travels toward
+    // the goal, and the vertical aim key picks the corner — push up for the
+    // top corner, down for the bottom one, nothing for the middle. A charged
+    // shot goes nearer the post.
+    const goalX = this.opponentGoalX(from.team);
+    const cornerReach = GOAL.mouth / 2 - 14; // 61px off centre at most
+    const aimY = this._aimY || 0;
+    let targetY = CY + aimY * cornerReach;
+    if (charge > 0.55) targetY += (this.rng() - 0.5) * 16;
+    else targetY += (this.rng() - 0.5) * 24;
+    targetY = clamp(targetY, CY - GOAL.mouth / 2 + 10, CY + GOAL.mouth / 2 - 10);
+    this.kickBall(from, goalX - from.x, targetY - from.y, power);
+    this.shotFlash = 0.12;
+  }
+
+  passBall(from) {
+    // Best teammate: ahead of the facing direction, not too far, not the GK
+    // unless nobody else is open.
+    let best = null;
+    let bestScore = -Infinity;
+    const fx = from.fx || TEAMS[from.team].attack;
+    const fy = from.fy || 0;
+    for (const mate of this.teamOf(from.team)) {
+      if (mate === from || mate.role === 'GK') continue;
+      const dx = mate.x - from.x;
+      const dy = mate.y - from.y;
+      const d = len(dx, dy);
+      if (d < 30 || d > 620) continue;
+      const align = (dx * fx + dy * fy) / d;
+      const score = align * 2 - d / 400;
+      if (score > bestScore) { bestScore = score; best = mate; }
+    }
+    if (!best) return false;
+    const dx = best.x - from.x;
+    const dy = best.y - from.y;
+    const d = len(dx, dy);
+    const speed = clamp(d * 1.6, 300, BALL.passSpeed);
+    this.ball.owner = null;
+    from.hasBall = false;
+    this.ball.vx = (dx / d) * speed;
+    this.ball.vy = (dy / d) * speed;
+    this.ball.receiver = best;
+    this.ball.lastTouch = from;
+    this.ball.noPick = 0.12;
+    from.kickCd = 0.3;
+    this.audio.tick();
+    return true;
+  }
+
+  tackle(p) {
+    // Poke the ball loose from the carrier standing next to us.
+    const carrier = this.ball.owner;
+    if (!carrier || carrier.team === p.team) return false;
+    if (dist(p.x, p.y, carrier.x, carrier.y) > 34) return false;
+    if (p.tackleCd > 0) return false;
+    const dx = this.ball.x - p.x;
+    const dy = this.ball.y - p.y;
+    const d = len(dx, dy) || 1;
+    const dir = (this.rng() - 0.5) * 1.2;
+    const cx = Math.cos(dir);
+    const sy = Math.sin(dir);
+    const vx = (dx / d) * cx - (dy / d) * sy;
+    const vy = (dx / d) * sy + (dy / d) * cx;
+    this.ball.owner = null;
+    carrier.hasBall = false;
+    this.ball.vx = vx * 280;
+    this.ball.vy = vy * 280;
+    this.ball.lastTouch = p;
+    this.ball.receiver = null;
+    this.ball.noPick = 0.25;
+    p.tackleCd = 0.9;
+    carrier.kickCd = 0.4;
+    // A little lunge into the challenge.
+    p.vx += (dx / d) * 160;
+    p.vy += (dy / d) * 160;
+    this.audio.tick();
+    return true;
+  }
+
+  // ---- goals -------------------------------------------------------------
+
+  goalScored(teamKey) {
+    this.score[teamKey] += 1;
+    this.scorer = teamKey;
+    this.goalMsg = teamKey === 'red' ? 'GOAL! MERAH!' : 'GOAL! BIRU!';
+    this.state = 'goal';
+    this.stateT = 2.6;
+    this.crowdExcite = 1;
+    this.audio.whistle('goal');
+    this.audio.cheer();
+    const gx = teamKey === 'red' ? PITCH.x + PITCH.w : PITCH.x;
+    const colors = ['#e5484d', '#3e7bfa', '#ffd166', '#ffffff', '#7dd3fc'];
+    for (let i = 0; i < 90; i++) {
+      this.particles.push({
+        x: gx + (this.rng() - 0.5) * 60,
+        y: CY + (this.rng() - 0.5) * 120,
+        vx: (this.rng() - 0.5) * 420,
+        vy: -80 - this.rng() * 320,
+        c: colors[(this.rng() * colors.length) | 0],
+        life: 2.4 + this.rng() * 0.8,
+        size: 3 + this.rng() * 4,
+      });
+    }
+  }
+
+  endMatch() {
+    this.state = 'fulltime';
+    this.stateT = 0;
+    this.charge = 0;
+    this.audio.whistle('full');
+    this.audio.cheer();
+  }
+
+  // ---- per-frame update --------------------------------------------------
+
+  update(dt, input) {
+    this.time += dt;
+    this.crowdExcite = Math.max(0, this.crowdExcite - dt * 0.4);
+    this.shotFlash = Math.max(0, this.shotFlash - dt);
+    this._updateParticles(dt);
+
+    if (this.state === 'title') {
+      this._idleSway(dt);
+      if (input.pressed('Enter') || input.mouse.clicked) this.startMatch();
+      return;
+    }
+    if (this.state === 'fulltime') {
+      this._idleSway(dt);
+      if (input.pressed('Enter') || input.mouse.clicked) this.startMatch();
+      return;
+    }
+    if (this.state === 'kickoff') {
+      this.stateT -= dt;
+      if (this.stateT <= 0) this.state = 'play';
+      return;
+    }
+    if (this.state === 'goal') {
+      this._updateBallFree(dt, true);
+      this.stateT -= dt;
+      if (this.stateT <= 0) {
+        // The team that conceded kicks off.
+        this.resetKickoff(this.scorer === 'red' ? 'blue' : 'red');
+      }
+      return;
+    }
+    // state === 'play'
+    this.clock -= dt;
+    if (this.clock <= 0) {
+      this.clock = 0;
+      this.endMatch();
+      return;
+    }
+    this._updatePlay(dt, input);
+  }
+
+  _idleSway(dt) {
+    // Title / full-time: players idle-bob on the spot, ball rests at centre.
+    for (const p of this.players) {
+      p.y = p.homeY + Math.sin(this.time * 1.6 + p.wobble) * 2.5;
+    }
+  }
+
+  _updateParticles(dt) {
+    for (const pt of this.particles) {
+      pt.life -= dt;
+      pt.vy += 340 * dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+    }
+    this.particles = this.particles.filter((pt) => pt.life > 0);
+  }
+
+  _updatePlay(dt, input) {
+    const ctrl = this.controlled();
+    this._aimX = 0; this._aimY = 0;
+
+    // --- human control ---
+    if (ctrl) {
+      const mv = input.moveVec();
+      this._aimX = mv.x; this._aimY = mv.y;
+      this._lastMove = mv;
+      const charging = ctrl.hasBall && input.held('Space');
+      const sprint = input.sprinting();
+      const speed = ctrl.hasBall
+        ? (sprint ? SPEED.dribble * 1.25 : SPEED.dribble)
+        : (sprint ? SPEED.sprint : SPEED.outfield);
+      if (charging) {
+        // Plant the feet to shoot: the player stops, and the move keys only
+        // pick the corner (up = top corner, down = bottom corner).
+        ctrl.vx = 0;
+        ctrl.vy = 0;
+      } else {
+        ctrl.vx = mv.x * speed;
+        ctrl.vy = mv.y * speed;
+      }
+      if (mv.x !== 0 || mv.y !== 0) {
+        const d = len(mv.x, mv.y);
+        ctrl.fx = mv.x / d; ctrl.fy = mv.y / d;
+      }
+      // Space: charge a shot with the ball, tackle without it.
+      if (input.pressed('Space') && !ctrl.hasBall) this.tackle(ctrl);
+      if (ctrl.hasBall && input.held('Space')) {
+        this.charge = clamp(this.charge + dt / BALL.chargeTime, 0, 1);
+      } else if (ctrl.hasBall && input.released('Space') && this.charge > 0) {
+        this.shoot(ctrl, this.charge);
+        this.charge = 0;
+      } else if (!ctrl.hasBall) {
+        this.charge = 0;
+      }
+      if (input.pressed('KeyX') && ctrl.hasBall) this.passBall(ctrl);
+    }
+
+    // --- AI for everyone else (and the carrier when it is AI) ---
+    for (const p of this.players) {
+      if (p.controlled) continue;
+      this._aiUpdate(p, dt);
+    }
+
+    // --- integrate players, keep them on the pitch ---
+    for (const p of this.players) {
+      p.tackleCd = Math.max(0, p.tackleCd - dt);
+      p.kickCd = Math.max(0, p.kickCd - dt);
+      p.decideT = Math.max(0, p.decideT - dt);
+      if (p.diveT > 0) {
+        p.diveT -= dt;
+        p.vx = p.diveX;
+        p.vy = p.diveY;
+        // Stop on the spot instead of diving past the ball's line.
+        if (p.diveTX !== undefined && dist(p.x, p.y, p.diveTX, p.diveTY) < 14) {
+          p.diveT = 0;
+          p.vx = 0;
+          p.vy = 0;
+        }
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      // Keep players inside the pitch (keepers may step into their goal).
+      const margin = p.role === 'GK' ? GOAL.depth + 4 : 6;
+      p.x = clamp(p.x, PITCH.x - margin, PITCH.x + PITCH.w + margin);
+      p.y = clamp(p.y, PITCH.y - 4, PITCH.y + PITCH.h + 4);
+      // Separate overlapping players a touch.
+      for (const q of this.players) {
+        if (q === p) continue;
+        const d = dist(p.x, p.y, q.x, q.y);
+        if (d > 0.01 && d < PLAYER_R * 2 - 2) {
+          const push = (PLAYER_R * 2 - 2 - d) / 2;
+          const nx = (p.x - q.x) / d;
+          const ny = (p.y - q.y) / d;
+          p.x += nx * push; p.y += ny * push;
+        }
+      }
+    }
+
+    // --- ball ---
+    if (this.ball.owner) {
+      const o = this.ball.owner;
+      const tx = o.x + o.fx * (PLAYER_R + BALL_R + 3);
+      const ty = o.y + o.fy * (PLAYER_R + BALL_R + 3);
+      // Loose dribble: the ball trails the feet instead of gluing to them.
+      const k = Math.min(1, dt * 11);
+      this.ball.x += (tx - this.ball.x) * k;
+      this.ball.y += (ty - this.ball.y) * k;
+      this.ball.vx = o.vx;
+      this.ball.vy = o.vy;
+    } else {
+      this._updateBallFree(dt, false);
+    }
+
+    // Control follows the ball.
+    this.setControl();
+  }
+
+  _updateBallFree(dt, celebratory) {
+    const b = this.ball;
+    b.noPick = Math.max(0, b.noPick - dt);
+    // Aftertouch: steer a shot you just took while it is still flying.
+    const ctrl = this.controlled();
+    if (!celebratory && ctrl && b.lastTouch === ctrl && len(b.vx, b.vy) > 220) {
+      const mv = this._lastMove || { x: 0, y: 0 };
+      b.vx += mv.x * BALL.aftertouch * dt;
+      b.vy += mv.y * BALL.aftertouch * dt;
+      const s = len(b.vx, b.vy);
+      if (s > BALL.maxSpeed) { b.vx *= BALL.maxSpeed / s; b.vy *= BALL.maxSpeed / s; }
+    }
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    const decay = Math.exp(-BALL.friction * dt);
+    b.vx *= decay;
+    b.vy *= decay;
+    if (len(b.vx, b.vy) < 4) { b.vx = 0; b.vy = 0; }
+
+    // Goal line: crossing it inside the mouth is a goal, outside it a wall.
+    const inMouth = b.y > CY - GOAL.mouth / 2 && b.y < CY + GOAL.mouth / 2;
+    if (!celebratory) {
+      if (b.x < PITCH.x && inMouth) { this.goalScored('blue'); return; }
+      if (b.x > PITCH.x + PITCH.w && inMouth) { this.goalScored('red'); return; }
+    } else {
+      // During the celebration the ball nestles in the net.
+      b.x = clamp(b.x, PITCH.x - GOAL.depth + 8, PITCH.x + PITCH.w + GOAL.depth - 8);
+    }
+    // Walls (top / bottom, and the goal line outside the mouth).
+    if (b.y < PITCH.y + BALL_R) { b.y = PITCH.y + BALL_R; b.vy = Math.abs(b.vy) * BALL.wallBounce; }
+    if (b.y > PITCH.y + PITCH.h - BALL_R) { b.y = PITCH.y + PITCH.h - BALL_R; b.vy = -Math.abs(b.vy) * BALL.wallBounce; }
+    if (b.x < PITCH.x + BALL_R && !inMouth) { b.x = PITCH.x + BALL_R; b.vx = Math.abs(b.vx) * BALL.wallBounce; }
+    if (b.x > PITCH.x + PITCH.w - BALL_R && !inMouth) { b.x = PITCH.x + PITCH.w - BALL_R; b.vx = -Math.abs(b.vx) * BALL.wallBounce; }
+    // In the net, the back of the net stops the ball.
+    if (inMouth) {
+      if (b.x < PITCH.x - GOAL.depth + BALL_R) { b.x = PITCH.x - GOAL.depth + BALL_R; b.vx = Math.abs(b.vx) * 0.15; }
+      if (b.x > PITCH.x + PITCH.w + GOAL.depth - BALL_R) { b.x = PITCH.x + PITCH.w + GOAL.depth - BALL_R; b.vx = -Math.abs(b.vx) * 0.15; }
+    }
+    // Goal posts: small circles at the mouth corners; the ball pings off.
+    for (const px of [PITCH.x, PITCH.x + PITCH.w]) {
+      for (const py of [CY - GOAL.mouth / 2, CY + GOAL.mouth / 2]) {
+        const d = dist(b.x, b.y, px, py);
+        if (d < BALL_R + 4 && d > 0.01) {
+          const nx = (b.x - px) / d;
+          const ny = (b.y - py) / d;
+          const dot = b.vx * nx + b.vy * ny;
+          if (dot < 0) {
+            b.vx -= 2 * dot * nx;
+            b.vy -= 2 * dot * ny;
+            b.vx *= BALL.postBounce;
+            b.vy *= BALL.postBounce;
+            this.audio.tick();
+          }
+          b.x = px + nx * (BALL_R + 4);
+          b.y = py + ny * (BALL_R + 4);
+        }
+      }
+    }
+    // Pickup: the intended receiver traps a fast ball; anyone takes a slow one.
+    if (b.noPick <= 0) {
+      if (b.receiver) {
+        const r = b.receiver;
+        if (dist(b.x, b.y, r.x, r.y) < 34 && r.kickCd <= 0) {
+          this._giveBall(r);
+          return;
+        }
+        if (len(b.vx, b.vy) < 60) b.receiver = null;
+      }
+      if (len(b.vx, b.vy) < 260) {
+        for (const p of this.players) {
+          if (p.kickCd > 0) continue;
+          if (dist(b.x, b.y, p.x, p.y) < PLAYER_R + BALL_R + 3) {
+            this._giveBall(p);
+            return;
+          }
+        }
+      }
+    }
+    // A fast ball deflects off bodies instead of being trapped, and stays
+    // live for a beat after the deflection (no instant vacuum catch).
+    if (len(b.vx, b.vy) >= 260) {
+      for (const p of this.players) {
+        const d = dist(b.x, b.y, p.x, p.y);
+        if (d < PLAYER_R + BALL_R && d > 0.01) {
+          const nx = (b.x - p.x) / d;
+          const ny = (b.y - p.y) / d;
+          const dot = b.vx * nx + b.vy * ny;
+          if (dot < 0) {
+            b.vx -= 1.6 * dot * nx;
+            b.vy -= 1.6 * dot * ny;
+            b.vx *= 0.55; b.vy *= 0.55;
+            b.noPick = 0.4;
+            this.audio.tick();
+          }
+        }
+      }
+    }
+  }
+
+  _giveBall(p) {
+    this.ball.owner = p;
+    p.hasBall = true;
+    this.ball.receiver = null;
+    this.ball.lastTouch = p;
+    this.ball.vx = 0;
+    this.ball.vy = 0;
+  }
+
+  // ---- AI ---------------------------------------------------------------
+
+  _moveToward(p, tx, ty, dt, speed) {
+    const dx = tx - p.x;
+    const dy = ty - p.y;
+    const d = len(dx, dy);
+    if (d < 4) { p.vx = 0; p.vy = 0; return; }
+    const s = Math.min(speed, d * 6);
+    p.vx = (dx / d) * s;
+    p.vy = (dy / d) * s;
+    p.fx = dx / d; p.fy = dy / d;
+  }
+
+  _aiUpdate(p, dt) {
+    const b = this.ball;
+    const goalX = this.opponentGoalX(p.team);
+    const ownX = this.ownGoalX(p.team);
+    const atk = TEAMS[p.team].attack;
+
+    if (p.role === 'GK') { this._aiKeeper(p, dt); return; }
+
+    const carrier = b.owner;
+    if (carrier === p) {
+      // I have the ball: drive at goal, shoot in range, pass when pressed.
+      const gd = dist(p.x, p.y, goalX, CY);
+      const nearestFoe = this._nearestFoe(p);
+      if (gd < 300 && p.decideT <= 0) {
+        p.decideT = 0.5;
+        this._aiShoot(p, goalX);
+        return;
+      }
+      if (nearestFoe && dist(p.x, p.y, nearestFoe.x, nearestFoe.y) < 46 && p.decideT <= 0) {
+        p.decideT = 0.6;
+        if (!this.passBall(p)) this._moveToward(p, goalX, CY, dt, SPEED.outfield);
+        return;
+      }
+      // Dribble upfield, veering away from the nearest opponent.
+      let ty = CY + (p.y - CY) * 0.4;
+      if (nearestFoe) ty += (p.y < nearestFoe.y ? -46 : 46);
+      this._moveToward(p, p.x + atk * 220, clamp(ty, PITCH.y + 30, PITCH.y + PITCH.h - 30), dt, SPEED.dribble);
+      return;
+    }
+
+    if (carrier && carrier.team === p.team) {
+      // A teammate has it: push up into space, ahead of the ball.
+      const shift = 0.35;
+      const tx = p.homeX + (b.x - p.homeX) * shift + atk * 60;
+      const ty = p.homeY + (b.y - p.homeY) * shift;
+      this._moveToward(p, tx, ty, dt, SPEED.outfield * 0.85);
+      return;
+    }
+
+    if (!carrier) {
+      // Loose ball: the nearest outfield player on my team chases it.
+      const mine = this.teamOf(p.team).filter((q) => q.role !== 'GK');
+      const nearest = mine.sort((a, c) => dist(a.x, a.y, b.x, b.y) - dist(c.x, c.y, b.x, b.y))[0];
+      if (nearest === p) {
+        this._moveToward(p, b.x, b.y, dt, SPEED.outfield);
+      } else {
+        const tx = p.homeX + (b.x - p.homeX) * 0.3;
+        const ty = p.homeY + (b.y - p.homeY) * 0.3;
+        this._moveToward(p, tx, ty, dt, SPEED.outfield * 0.8);
+      }
+      return;
+    }
+
+    // The opponent has it: nearest presses, the rest get goal-side.
+    const mine = this.teamOf(p.team).filter((q) => q.role !== 'GK');
+    const nearest = mine.sort((a, c) => dist(a.x, a.y, carrier.x, carrier.y) - dist(c.x, c.y, carrier.x, carrier.y))[0];
+    if (nearest === p) {
+      this._moveToward(p, carrier.x, carrier.y, dt, SPEED.sprint * 0.96);
+      if (dist(p.x, p.y, carrier.x, carrier.y) < 30) this.tackle(p);
+    } else {
+      const gx = ownX;
+      const tx = carrier.x + (gx - carrier.x) * 0.25;
+      const ty = p.homeY + (carrier.y - p.homeY) * 0.3;
+      this._moveToward(p, tx, ty, dt, SPEED.outfield * 0.85);
+    }
+  }
+
+  _aiKeeper(p, dt) {
+    const b = this.ball;
+    const gx = this.ownGoalX(p.team);
+    const lineX = gx + (TEAMS[p.team].attack === 1 ? 16 : -16);
+    // The keeper holds the line between the ball and the goal's centre, but
+    // only mirrors the ball part-way: a keeper glued to the ball's line
+    // would cover both corners at once. Corners stay open.
+    let targetY = clamp(CY + (b.y - CY) * 0.45, CY - GOAL.mouth / 2 - 26, CY + GOAL.mouth / 2 + 26);
+    // A shot is coming: dive at where it will cross the line. The keeper
+    // reads the shot but has to guess the corner — a well-placed shot beats
+    // him, a central one does not.
+    if (!b.owner && len(b.vx, b.vy) > 280 && p.diveT <= 0) {
+      const towardGoal = (TEAMS[p.team].attack === 1 && b.vx < 0) || (TEAMS[p.team].attack === -1 && b.vx > 0);
+      const close = Math.abs(b.x - gx) < 300;
+      if (towardGoal && close) {
+        const t = (gx - b.x) / (b.vx || 1);
+        if (t > 0 && t < 0.9) {
+          const py = b.y + b.vy * t + (this.rng() - 0.5) * 90;
+          if (Math.abs(py - CY) < GOAL.mouth / 2 + 46) {
+            p.diveT = 0.38;
+            p.diveTX = lineX;
+            p.diveTY = clamp(py, CY - 90, CY + 90);
+            const dx = p.diveTX - p.x;
+            const dy = p.diveTY - p.y;
+            const d = len(dx, dy) || 1;
+            p.diveX = (dx / d) * SPEED.gkDive;
+            p.diveY = (dy / d) * SPEED.gkDive;
+            targetY = p.diveTY;
+          }
+        }
+      }
+    }
+    if (p.diveT <= 0) this._moveToward(p, lineX, targetY, dt, SPEED.gk);
+    // Smother a slow ball that reaches the keeper, then punt it upfield.
+    if (!b.owner && len(b.vx, b.vy) < 260 && dist(b.x, b.y, p.x, p.y) < PLAYER_R + BALL_R + 4 && p.kickCd <= 0) {
+      this._giveBall(p);
+      p.decideT = 0.6;
+    }
+    if (p.hasBall) {
+      p.decideT -= dt;
+      if (p.decideT <= 0) {
+        // Punt upfield toward the far forward, with a little spread.
+        const mates = this.teamOf(p.team).filter((q) => q.role === 'FWD');
+        const target = mates[(this.rng() * mates.length) | 0] || null;
+        const tx = target ? target.x : CX + TEAMS[p.team].attack * 200;
+        const ty = target ? target.y + (this.rng() - 0.5) * 120 : CY;
+        this.kickBall(p, tx - p.x, ty - p.y, 560);
+      }
+    }
+  }
+
+  _aiShoot(p, goalX) {
+    // Aim at the mouth with error; a far shot is weaker and wilder.
+    const d = dist(p.x, p.y, goalX, CY);
+    const err = (this.rng() - 0.5) * (d < 200 ? 70 : 130);
+    const ty = clamp(CY + err, CY - GOAL.mouth / 2 + 8, CY + GOAL.mouth / 2 - 8);
+    const power = clamp(560 + (300 - d) * 0.5, 480, 720);
+    this.kickBall(p, goalX - p.x, ty - p.y, power);
+  }
+
+  _nearestFoe(p) {
+    let best = null;
+    let bd = Infinity;
+    for (const q of this.players) {
+      if (q.team === p.team) continue;
+      const d = dist(p.x, p.y, q.x, q.y);
+      if (d < bd) { bd = d; best = q; }
+    }
+    return best;
+  }
+
+  // ---- screenshot states -------------------------------------------------
+  // ?shot=start|play|goal|end sets up a deterministic state for screenshots
+  // (the same idea as the kit starter's shots.json). Normal play never uses it.
+
+  setShot(shot) {
+    this.resetMatch();
+    if (shot === 'play') {
+      this.resetKickoff('blue');
+      this.state = 'play';
+      this.score = { red: 1, blue: 0 };
+      this.clock = 107;
+      // A live attack: MERAH's forward dribbling at the BIRU box.
+      const fwd = this.players.find((p) => p.team === 'red' && p.role === 'FWD' && p.num === 5);
+      fwd.x = 880; fwd.y = 330; fwd.fx = 1; fwd.fy = 0;
+      this.ball.owner = fwd; fwd.hasBall = true;
+      this.ball.x = fwd.x + 20; this.ball.y = fwd.y;
+      const def = this.players.find((p) => p.team === 'blue' && p.role === 'DEF' && p.num === 2);
+      def.x = 950; def.y = 300;
+      this.setControl();
+    } else if (shot === 'goal') {
+      this.resetKickoff('blue');
+      this.state = 'goal';
+      this.stateT = 2.6;
+      this.score = { red: 2, blue: 1 };
+      this.clock = 64;
+      this.scorer = 'red';
+      this.goalMsg = 'GOAL! MERAH!';
+      this.crowdExcite = 1;
+      this.ball.owner = null;
+      this.ball.x = PITCH.x + PITCH.w + GOAL.depth - 12;
+      this.ball.y = CY - 30;
+      this.ball.vx = 30; this.ball.vy = -10;
+      const colors = ['#e5484d', '#3e7bfa', '#ffd166', '#ffffff', '#7dd3fc'];
+      for (let i = 0; i < 90; i++) {
+        this.particles.push({
+          x: PITCH.x + PITCH.w + (this.rng() - 0.5) * 60,
+          y: CY + (this.rng() - 0.5) * 120,
+          vx: (this.rng() - 0.5) * 420,
+          vy: -80 - this.rng() * 320,
+          c: colors[(this.rng() * colors.length) | 0],
+          life: 2.4 + this.rng() * 0.8,
+          size: 3 + this.rng() * 4,
+        });
+      }
+    } else if (shot === 'end') {
+      this.state = 'fulltime';
+      this.score = { red: 3, blue: 2 };
+      this.clock = 0;
+    }
+    // 'start' (or anything else) leaves the title screen as resetMatch set it.
+  }
+
+  result() {
+    if (this.score.red > this.score.blue) return 'win';
+    if (this.score.red < this.score.blue) return 'loss';
+    return 'draw';
+  }
+}
